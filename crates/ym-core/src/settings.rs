@@ -1,0 +1,491 @@
+use std::collections::HashMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use tracing::warn;
+
+use crate::audio_cache::{CACHE_LIMITS_MB, DEFAULT_CACHE_LIMIT_MB};
+#[cfg(not(target_os = "android"))]
+use crate::config::APP_DATA_NAME;
+use crate::config::{AudioQuality, EqualizerConfig};
+use crate::discord::DEFAULT_DISCORD_CLIENT_ID;
+use crate::{api::models::WaveFilters, player::queue::PlayQueue};
+
+const LEGACY_PLACEHOLDER_DISCORD_ID: &str = "000000000000000000";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PlayerSession {
+    pub uid: u64,
+    #[serde(default)]
+    pub epoch: u64,
+    pub queue: PlayQueue,
+    pub position_ms: u64,
+    pub wave: Option<SavedWave>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PlayerPosition {
+    pub uid: u64,
+    pub epoch: u64,
+    pub index: Option<usize>,
+    pub track_id: String,
+    pub position_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SavedWave {
+    #[serde(default)]
+    pub station: Option<crate::api::models::WaveStation>,
+    #[serde(default)]
+    pub radio_session_id: Option<String>,
+    pub filters: WaveFilters,
+    pub cursor: Option<String>,
+    pub batch_id: Option<String>,
+    pub track_batches: HashMap<String, String>,
+}
+
+fn write_json_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let temp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let result = fs::write(&temp, bytes).and_then(|_| fs::rename(&temp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
+}
+
+fn remove_if_exists(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+impl PlayerPosition {
+    pub(crate) fn path_for_session(session_path: &Path) -> PathBuf {
+        session_path.with_file_name("player-position.json")
+    }
+
+    fn load_from(path: &Path) -> Option<Self> {
+        let raw = fs::read(path).ok()?;
+        serde_json::from_slice(&raw)
+            .inspect_err(|err| {
+                warn!(
+                    "не удалось прочитать позицию сессии {}: {err}",
+                    path.display()
+                )
+            })
+            .ok()
+    }
+
+    pub fn save(&self) -> io::Result<()> {
+        let path = PlayerSession::file_path()
+            .map(|session_path| Self::path_for_session(&session_path))
+            .ok_or_else(|| io::Error::other("папка настроек недоступна"))?;
+        self.save_to(&path)
+    }
+
+    pub(crate) fn save_to(&self, path: &Path) -> io::Result<()> {
+        let bytes = serde_json::to_vec(self)?;
+        write_json_atomic(path, &bytes)
+    }
+}
+
+impl PlayerSession {
+    fn file_path() -> Option<PathBuf> {
+        AppSettings::file_path().map(|path| path.with_file_name("player-session.json"))
+    }
+
+    pub fn load(uid: u64) -> Option<Self> {
+        let path = Self::file_path()?;
+        Self::load_from(&path, uid)
+    }
+
+    pub(crate) fn load_from(path: &Path, uid: u64) -> Option<Self> {
+        let raw = fs::read(path).ok()?;
+        let mut session: Self = serde_json::from_slice(&raw)
+            .inspect_err(|err| warn!("не удалось прочитать сессию {}: {err}", path.display()))
+            .ok()?;
+        if session.uid != uid {
+            return None;
+        }
+        session.queue.validate_resume();
+        let pos_path = PlayerPosition::path_for_session(path);
+        if let Some(pos) = PlayerPosition::load_from(&pos_path)
+            && pos.uid == uid
+            && session.epoch != 0
+            && pos.epoch == session.epoch
+            && pos.index == session.queue.current_index()
+            && session
+                .queue
+                .current()
+                .is_some_and(|track| track.id == pos.track_id)
+        {
+            session.position_ms = pos.position_ms;
+        }
+        Some(session)
+    }
+
+    pub fn save(&self) -> io::Result<()> {
+        let path =
+            Self::file_path().ok_or_else(|| io::Error::other("папка настроек недоступна"))?;
+        self.save_to(&path)
+    }
+
+    pub(crate) fn save_to(&self, path: &Path) -> io::Result<()> {
+        let bytes = serde_json::to_vec(self)?;
+        write_json_atomic(path, &bytes)?;
+        let _ = remove_if_exists(&PlayerPosition::path_for_session(path));
+        Ok(())
+    }
+
+    pub(crate) fn clear_at(path: &Path) {
+        if let Err(err) = remove_if_exists(path) {
+            warn!("не удалось удалить сессию плеера: {err}");
+        }
+        if let Err(err) = remove_if_exists(&PlayerPosition::path_for_session(path)) {
+            warn!("не удалось удалить позицию сессии плеера: {err}");
+        }
+    }
+
+    pub fn clear() {
+        if let Some(path) = Self::file_path() {
+            Self::clear_at(&path);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DiscordPreferences {
+    pub enabled: bool,
+    pub show_on_pause: bool,
+    pub show_track_details: bool,
+}
+
+impl DiscordPreferences {
+    pub fn shows_track(self, playing: bool, paused: bool) -> bool {
+        self.enabled && (playing || (paused && self.show_on_pause))
+    }
+}
+
+impl Default for DiscordPreferences {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            show_on_pause: false,
+            show_track_details: true,
+        }
+    }
+}
+
+/// Пользовательские настройки приложения, сохраняемые на диск в JSON.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AppSettings {
+    /// Необязательное пользовательское переопределение Discord Application ID (пусто = встроенный ID).
+    pub discord_client_id: String,
+    pub discord_preferences: DiscordPreferences,
+    pub close_to_tray: bool,
+    pub close_action_asked: bool,
+    pub quality: AudioQuality,
+    pub web_free_mode: bool,
+    pub offline_directory: Option<PathBuf>,
+    pub audio_cache_limit_mb: u32,
+    pub volume: f32,
+    pub equalizer: EqualizerConfig,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            discord_client_id: String::new(),
+            discord_preferences: DiscordPreferences::default(),
+            close_to_tray: true,
+            close_action_asked: false,
+            quality: AudioQuality::Lossless,
+            web_free_mode: false,
+            offline_directory: None,
+            audio_cache_limit_mb: DEFAULT_CACHE_LIMIT_MB,
+            volume: 0.35,
+            equalizer: EqualizerConfig::default(),
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+static ANDROID_DATA_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+impl AppSettings {
+    #[cfg(target_os = "android")]
+    pub fn init_android_data_dir(dir: PathBuf) {
+        let _ = ANDROID_DATA_DIR.set(dir);
+    }
+    pub(crate) fn uses_web_free_mode(&self, has_plus: bool) -> bool {
+        self.web_free_mode || !has_plus
+    }
+
+    fn file_path() -> Option<PathBuf> {
+        #[cfg(target_os = "android")]
+        return ANDROID_DATA_DIR.get().map(|dir| dir.join("settings.json"));
+
+        #[cfg(not(target_os = "android"))]
+        dirs::config_dir().map(|dir| dir.join(APP_DATA_NAME).join("settings.json"))
+    }
+
+    pub(crate) fn audio_cache_dir() -> Option<PathBuf> {
+        Self::file_path().map(|path| path.with_file_name("audio_cache"))
+    }
+
+    pub fn default_offline_dir() -> Option<PathBuf> {
+        Self::file_path().map(|path| path.with_file_name("offline_tracks"))
+    }
+
+    pub fn offline_dir(&self) -> Option<PathBuf> {
+        self.offline_directory
+            .clone()
+            .or_else(Self::default_offline_dir)
+    }
+
+    /// Возвращает эффективный Discord Application ID с учётом пользовательского переопределения,
+    /// переменной окружения и встроенного значения по умолчанию.
+    pub fn resolve_discord_client_id(override_id: &str) -> String {
+        let trimmed = override_id.trim();
+        if !Self::is_legacy_or_empty_discord_id(trimmed) {
+            return trimmed.to_owned();
+        }
+        std::env::var("DISCORD_CLIENT_ID")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !Self::is_legacy_or_empty_discord_id(s))
+            .unwrap_or_else(|| DEFAULT_DISCORD_CLIENT_ID.to_owned())
+    }
+
+    fn is_legacy_or_empty_discord_id(id: &str) -> bool {
+        id.is_empty()
+            || id == LEGACY_PLACEHOLDER_DISCORD_ID
+            || id == "1283109459463377011"
+            || id == "1566416767265010769"
+    }
+
+    pub fn effective_discord_client_id(&self) -> String {
+        Self::resolve_discord_client_id(&self.discord_client_id)
+    }
+
+    /// Загружает настройки из файла или возвращает значения по умолчанию.
+    pub fn load() -> Self {
+        let Some(path) = Self::file_path() else {
+            return Self::default();
+        };
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return Self::default();
+        };
+        let mut settings: Self = serde_json::from_str(&raw).unwrap_or_else(|err| {
+            warn!("не удалось прочитать настройки {}: {err}", path.display());
+            Self::default()
+        });
+        let trimmed_discord = settings.discord_client_id.trim();
+        if Self::is_legacy_or_empty_discord_id(trimmed_discord) {
+            settings.discord_client_id.clear();
+        }
+        if !CACHE_LIMITS_MB.contains(&settings.audio_cache_limit_mb) {
+            settings.audio_cache_limit_mb = DEFAULT_CACHE_LIMIT_MB;
+        }
+        settings
+    }
+
+    /// Сохраняет настройки в JSON.
+    pub fn save(&self) {
+        if let Err(error) = self.save_checked() {
+            warn!("не удалось сохранить настройки: {error}");
+        }
+    }
+
+    pub(crate) fn save_checked(&self) -> io::Result<()> {
+        let path =
+            Self::file_path().ok_or_else(|| io::Error::other("папка настроек недоступна"))?;
+        crate::offline::write_atomic(&path, &serde_json::to_vec_pretty(self)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn player_session_replaces_snapshot_and_only_restores_its_account() {
+        use crate::{api::models::Track, player::queue::RepeatMode};
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("session-test-{}.json", uuid::Uuid::new_v4()));
+        let mut queue = PlayQueue::default();
+        let track = |id: &str| Track {
+            id: id.into(),
+            title: id.into(),
+            ..Track::default()
+        };
+        queue.set_tracks(vec![track("1"), track("2")], Some(1));
+        queue.set_repeat(RepeatMode::One);
+        queue.toggle_shuffle();
+        let mut session = PlayerSession {
+            uid: 7,
+            epoch: 10,
+            queue,
+            position_ms: 12_345,
+            wave: None,
+        };
+        session.save_to(&path).unwrap();
+        session.position_ms = 24_567;
+        session.save_to(&path).unwrap();
+        assert!(PlayerSession::load_from(&path, 8).is_none());
+        let restored = PlayerSession::load_from(&path, 7).unwrap();
+        assert_eq!(restored.position_ms, 24_567);
+        assert_eq!(restored.queue.current().unwrap().id, "2");
+        assert_eq!(restored.queue.tracks().len(), 2);
+        assert_eq!(restored.queue.repeat(), RepeatMode::One);
+        assert!(restored.queue.is_shuffled());
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn lightweight_position_updates_matching_session_and_ignores_stale_epochs() {
+        use crate::api::models::Track;
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("session-pos-test-{}", uuid::Uuid::new_v4()));
+        let session_path = dir.join("player-session.json");
+        let pos_path = PlayerPosition::path_for_session(&session_path);
+        let mut queue = PlayQueue::default();
+        let track = |id: &str| Track {
+            id: id.into(),
+            title: id.into(),
+            ..Track::default()
+        };
+        queue.set_tracks(vec![track("1"), track("2")], Some(1));
+        let session = PlayerSession {
+            uid: 7,
+            epoch: 42,
+            queue,
+            position_ms: 5_000,
+            wave: None,
+        };
+        session.save_to(&session_path).unwrap();
+
+        // Matching epoch/uid/index/track updates position without touching full session file.
+        PlayerPosition {
+            uid: 7,
+            epoch: 42,
+            index: Some(1),
+            track_id: "2".into(),
+            position_ms: 91_234,
+        }
+        .save_to(&pos_path)
+        .unwrap();
+        assert_eq!(
+            PlayerSession::load_from(&session_path, 7)
+                .unwrap()
+                .position_ms,
+            91_234
+        );
+
+        // Stale epoch or mismatched track is ignored safely.
+        PlayerPosition {
+            uid: 7,
+            epoch: 41,
+            index: Some(1),
+            track_id: "2".into(),
+            position_ms: 111,
+        }
+        .save_to(&pos_path)
+        .unwrap();
+        assert_eq!(
+            PlayerSession::load_from(&session_path, 7)
+                .unwrap()
+                .position_ms,
+            5_000
+        );
+
+        PlayerPosition {
+            uid: 7,
+            epoch: 42,
+            index: Some(1),
+            track_id: "1".into(),
+            position_ms: 222,
+        }
+        .save_to(&pos_path)
+        .unwrap();
+        assert_eq!(
+            PlayerSession::load_from(&session_path, 7)
+                .unwrap()
+                .position_ms,
+            5_000
+        );
+
+        // Saving full session removes stale position file.
+        session.save_to(&session_path).unwrap();
+        assert!(!pos_path.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn close_to_tray_defaults_on_and_preserves_explicit_off() {
+        let legacy: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(legacy.close_to_tray);
+        assert!(!legacy.close_action_asked);
+        let disabled: AppSettings = serde_json::from_str(r#"{"closeToTray":false}"#).unwrap();
+        let reloaded: AppSettings =
+            serde_json::from_str(&serde_json::to_string(&disabled).unwrap()).unwrap();
+        assert!(!reloaded.close_to_tray);
+    }
+
+    #[test]
+    fn audio_cache_defaults_to_one_gib_and_preserves_explicit_off() {
+        let legacy: AppSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.audio_cache_limit_mb, 1024);
+        let disabled: AppSettings = serde_json::from_str(r#"{"audioCacheLimitMb":0}"#).unwrap();
+        let reloaded: AppSettings =
+            serde_json::from_str(&serde_json::to_string(&disabled).unwrap()).unwrap();
+        assert_eq!(reloaded.audio_cache_limit_mb, 0);
+    }
+
+    #[test]
+    fn discord_preferences_migrate_and_preserve_explicit_choices() {
+        let legacy: AppSettings =
+            serde_json::from_str(r#"{"discordClientId":"123456789012345678"}"#).unwrap();
+        assert_eq!(legacy.effective_discord_client_id(), "123456789012345678");
+        assert_eq!(legacy.discord_preferences, DiscordPreferences::default());
+        let settings = AppSettings {
+            discord_client_id: DEFAULT_DISCORD_CLIENT_ID.to_owned(),
+            discord_preferences: DiscordPreferences {
+                enabled: false,
+                show_on_pause: true,
+                show_track_details: false,
+            },
+            ..legacy
+        };
+        let reloaded: AppSettings =
+            serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(
+            reloaded.effective_discord_client_id(),
+            DEFAULT_DISCORD_CLIENT_ID
+        );
+        assert_eq!(reloaded.discord_preferences, settings.discord_preferences);
+        assert!(!reloaded.discord_preferences.shows_track(true, false));
+        assert!(!DiscordPreferences::default().shows_track(false, true));
+        assert!(
+            DiscordPreferences {
+                enabled: true,
+                ..reloaded.discord_preferences
+            }
+            .shows_track(false, true)
+        );
+    }
+}

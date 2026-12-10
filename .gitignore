@@ -1,0 +1,35 @@
+# Build outputs and package caches
+/target/
+**/target/
+node_modules/
+/src-tauri/gen/android/app/build/
+/src-tauri/gen/android/.gradle/
+/src-tauri/gen/android/.kotlin/
+/src-tauri/gen/schemas/
+*.apk
+*.aab
+*.exe
+*.msi
+*.pdb
+*.log
+.DS_Store
+
+# Local credentials, sessions and signing keys
+.env
+.env.*
+*token*.json
+*session*.json
+*credential*.json
+*secret*.json
+*.jks
+*.keystore
+*.pfx
+*.p12
+*.key
+*.pem
+local.properties
+key.properties
+keystore.properties
+
+# Local handoff notes
+/HANDOFF_HYDROGEN.md

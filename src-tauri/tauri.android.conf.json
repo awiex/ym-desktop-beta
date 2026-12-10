@@ -1,0 +1,21 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Яндекс Музыка Beta",
+        "transparent": false
+      }
+    ],
+    "appDirectoriesOverride": {
+      "data": "$DATA/ym-desktop-beta",
+      "localData": "$LOCALDATA/ru.awiex.yandexmusic.beta"
+    }
+  },
+  "bundle": {
+    "android": {
+      "minSdkVersion": 26
+    }
+  }
+}

@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>YM Desktop · awiex</title>
+  <defs>
+    <path id="tile" d="M321 51h382C813 51 873 62 918 106S973 211 973 321v382C973 813 962 873 918 918S813 973 703 973H321C211 973 151 962 106 918S51 813 51 703V321C51 211 62 151 106 106S211 51 321 51Z"/>
+    <path id="signal" d="M232 547h92c27 0 48-15 60-43l59-143c10-25 46-23 53 4l65 292c6 27 43 30 54 4l60-135c12-26 33-41 61-41h56"/>
+    <linearGradient id="graphite" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#23232a"/>
+      <stop offset=".48" stop-color="#121216"/>
+      <stop offset="1" stop-color="#121216"/>
+    </linearGradient>
+    <radialGradient id="reflection" cx=".28" cy="0" r=".8" gradientTransform="matrix(1 0 0 .58 0 0)">
+      <stop stop-color="#b7c3e1" stop-opacity=".16"/>
+      <stop offset="1" stop-color="#b7c3e1" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2=".28" y2="1">
+      <stop stop-color="#666672"/>
+      <stop offset=".43" stop-color="#35353e"/>
+      <stop offset="1" stop-color="#292930"/>
+    </linearGradient>
+    <radialGradient id="ambient">
+      <stop stop-color="#ff9e00" stop-opacity=".13"/>
+      <stop offset="1" stop-color="#ff9e00" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="amber" gradientUnits="userSpaceOnUse" x1="260" y1="390" x2="778" y2="680">
+      <stop stop-color="#ffcc00"/>
+      <stop offset=".42" stop-color="#ffb900"/>
+      <stop offset="1" stop-color="#ff8a00"/>
+    </linearGradient>
+    <filter id="glow" x="125" y="215" width="775" height="600" filterUnits="userSpaceOnUse">
+      <feGaussianBlur stdDeviation="30"/>
+    </filter>
+    <clipPath id="inside">
+      <use href="#tile"/>
+    </clipPath>
+  </defs>
+  <use href="#tile" fill="url(#graphite)"/>
+  <g clip-path="url(#inside)">
+    <path d="M51 51h922v660H51z" fill="url(#reflection)"/>
+    <ellipse cx="512" cy="527" rx="418" ry="387" fill="url(#ambient)"/>
+  </g>
+  <use href="#tile" fill="none" stroke="url(#rim)" stroke-width="9"/>
+  <g fill="none" stroke-width="82" stroke-linecap="round" stroke-linejoin="round">
+    <use href="#signal" stroke="#ff9400" opacity=".42" filter="url(#glow)"/>
+    <use href="#signal" stroke="url(#amber)"/>
+  </g>
+</svg>
