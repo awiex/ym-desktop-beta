@@ -14,7 +14,7 @@
 | Windows x64 | [Установщик NSIS (.exe)](https://github.com/awiex/ym-desktop-beta/releases/download/v0.1.0/ym-desktop-beta-0.1.0-windows-x64-setup.exe) |
 | Android 8.0 и новее, ARM64 | [Установщик (.apk)](https://github.com/awiex/ym-desktop-beta/releases/download/v0.1.0/ym-desktop-beta-0.1.0-android-arm64.apk) |
 
-Другие версии доступны в [Releases](https://github.com/awiex/ym-desktop-beta/releases). Для скачивания войдите в GitHub под аккаунтом с доступом к приватному репозиторию.
+Другие версии доступны в [Releases](https://github.com/awiex/ym-desktop-beta/releases). Установщики доступны для скачивания без входа в GitHub.
 
 ## Подготовка к сборке
 
