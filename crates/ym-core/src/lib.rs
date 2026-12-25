@@ -25,5 +25,6 @@ pub use engine::{
     AppCommand, CatalogRequest, EngineEvent, EngineHandle, PlaybackPhase, spawn_engine,
 };
 pub use error::{ApiError, AuthError, DiscordError, PlayerError, YmError};
+pub use player::{AudioDeviceList, StreamFormat, list_output_devices};
 pub use player::queue::RepeatMode;
 pub use settings::{AppSettings, DiscordPreferences};

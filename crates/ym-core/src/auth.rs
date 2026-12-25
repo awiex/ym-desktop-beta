@@ -1,11 +1,19 @@
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use keyring::Entry;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 use keyring_core::Entry;
 
 #[cfg(target_os = "android")]
 pub fn init_android_credentials() -> Result<(), AuthError> {
     let store = android_native_keyring_store::Store::new_with_configuration(&Default::default())?;
+    keyring_core::set_default_store(store);
+    Ok(())
+}
+
+#[cfg(target_os = "ios")]
+pub fn init_ios_credentials() -> Result<(), AuthError> {
+    let store =
+        apple_native_keyring_store::protected::Store::new_with_configuration(&Default::default())?;
     keyring_core::set_default_store(store);
     Ok(())
 }

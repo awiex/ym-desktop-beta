@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use crate::audio_cache::{CACHE_LIMITS_MB, DEFAULT_CACHE_LIMIT_MB};
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use crate::config::APP_DATA_NAME;
 use crate::config::{AudioQuality, EqualizerConfig};
 use crate::discord::DEFAULT_DISCORD_CLIENT_ID;
@@ -188,6 +188,21 @@ impl Default for DiscordPreferences {
 }
 
 /// Пользовательские настройки приложения, сохраняемые на диск в JSON.
+pub const CROSSFADE_CHOICES_SECS: [u8; 4] = [0, 3, 4, 5];
+pub const DEFAULT_CROSSFADE_SECS: u8 = 4;
+
+fn default_crossfade_secs() -> u8 {
+    DEFAULT_CROSSFADE_SECS
+}
+
+pub fn normalize_crossfade_secs(secs: u8) -> u8 {
+    if CROSSFADE_CHOICES_SECS.contains(&secs) {
+        secs
+    } else {
+        DEFAULT_CROSSFADE_SECS
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AppSettings {
@@ -200,8 +215,11 @@ pub struct AppSettings {
     pub web_free_mode: bool,
     pub offline_directory: Option<PathBuf>,
     pub audio_cache_limit_mb: u32,
+    #[serde(default = "default_crossfade_secs")]
+    pub crossfade_secs: u8,
     pub volume: f32,
     pub equalizer: EqualizerConfig,
+    pub audio_output_device: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -215,29 +233,31 @@ impl Default for AppSettings {
             web_free_mode: false,
             offline_directory: None,
             audio_cache_limit_mb: DEFAULT_CACHE_LIMIT_MB,
+            crossfade_secs: DEFAULT_CROSSFADE_SECS,
             volume: 0.35,
             equalizer: EqualizerConfig::default(),
+            audio_output_device: None,
         }
     }
 }
 
-#[cfg(target_os = "android")]
-static ANDROID_DATA_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+#[cfg(any(target_os = "android", target_os = "ios"))]
+static MOBILE_DATA_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 impl AppSettings {
-    #[cfg(target_os = "android")]
-    pub fn init_android_data_dir(dir: PathBuf) {
-        let _ = ANDROID_DATA_DIR.set(dir);
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    pub fn init_mobile_data_dir(dir: PathBuf) {
+        let _ = MOBILE_DATA_DIR.set(dir);
     }
     pub(crate) fn uses_web_free_mode(&self, has_plus: bool) -> bool {
         self.web_free_mode || !has_plus
     }
 
     fn file_path() -> Option<PathBuf> {
-        #[cfg(target_os = "android")]
-        return ANDROID_DATA_DIR.get().map(|dir| dir.join("settings.json"));
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        return MOBILE_DATA_DIR.get().map(|dir| dir.join("settings.json"));
 
-        #[cfg(not(target_os = "android"))]
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         dirs::config_dir().map(|dir| dir.join(APP_DATA_NAME).join("settings.json"))
     }
 
@@ -299,6 +319,7 @@ impl AppSettings {
         if !CACHE_LIMITS_MB.contains(&settings.audio_cache_limit_mb) {
             settings.audio_cache_limit_mb = DEFAULT_CACHE_LIMIT_MB;
         }
+        settings.crossfade_secs = normalize_crossfade_secs(settings.crossfade_secs);
         settings
     }
 
@@ -486,6 +507,36 @@ mod tests {
                 ..reloaded.discord_preferences
             }
             .shows_track(false, true)
+        );
+    }
+
+    #[test]
+    fn crossfade_defaults_to_four_seconds_and_preserves_valid_choices() {
+        let legacy: AppSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.crossfade_secs, 4);
+        for valid in [0_u8, 3, 4, 5] {
+            let json = format!(r#"{{"crossfadeSecs":{valid}}}"#);
+            let parsed: AppSettings = serde_json::from_str(&json).unwrap();
+            assert_eq!(normalize_crossfade_secs(parsed.crossfade_secs), valid);
+        }
+        assert_eq!(normalize_crossfade_secs(12), 4);
+    }
+
+    #[test]
+    fn audio_output_device_defaults_none_and_round_trips() {
+        let legacy: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(legacy.audio_output_device.is_none());
+        let custom: AppSettings =
+            serde_json::from_str(r#"{"audioOutputDevice":"Speakers (USB Audio)"}"#).unwrap();
+        assert_eq!(
+            custom.audio_output_device.as_deref(),
+            Some("Speakers (USB Audio)")
+        );
+        let reloaded: AppSettings =
+            serde_json::from_str(&serde_json::to_string(&custom).unwrap()).unwrap();
+        assert_eq!(
+            reloaded.audio_output_device.as_deref(),
+            Some("Speakers (USB Audio)")
         );
     }
 }

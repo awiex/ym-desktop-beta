@@ -1,0 +1,72 @@
+name: Build iOS IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/**"
+      - "src-tauri/**"
+      - "ui/**"
+      - ".github/workflows/ios.yml"
+
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+
+jobs:
+  build-ios:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain with iOS target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cache Tauri CLI
+        id: cache-tauri-cli
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-tauri
+          key: ${{ runner.os }}-cargo-tauri-2.13.0
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Install Tauri CLI
+        if: steps.cache-tauri-cli.outputs.cache-hit != 'true'
+        run: cargo install tauri-cli --version "2.13.0" --locked
+
+      - name: Initialize iOS Xcode project
+        run: cargo tauri ios init --ci
+
+      - name: Generate iOS AppIcon set
+        run: |
+          sips -z 1024 1024 src-tauri/icons/icon.png --out /tmp/ym-icon-1024.png
+          cargo tauri icon /tmp/ym-icon-1024.png --ios-color "#0b0810"
+
+      - name: Build unsigned IPA (aarch64-apple-ios)
+        run: cargo tauri ios build --target aarch64 --no-sign --ci
+
+      - name: List built iOS artifacts
+        run: find src-tauri/gen/apple/build -maxdepth 4 \( -name "*.ipa" -o -name "*.app" \) -print
+
+      - name: Upload iOS IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ym-ios-ipa
+          if-no-files-found: error
+          path: src-tauri/gen/apple/build/**/*.ipa

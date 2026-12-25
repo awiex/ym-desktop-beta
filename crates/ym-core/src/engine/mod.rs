@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,7 +17,6 @@ use crate::api::models::{
     SearchArtist, SearchResults, Track, WaveFilters,
 };
 use crate::api::pins::PinSnapshot;
-use crate::api::slides::YearRecap;
 use crate::audio_cache::{AudioCacheKey, AudioCacheStatus, CACHE_LIMITS_MB, DiskAudioCache};
 use crate::auth::TokenStore;
 use crate::config::{AudioQuality, EqualizerConfig};
@@ -25,7 +24,10 @@ use crate::discord::{DiscordConfig, DiscordRpcHandle, DiscordStatus, TrackInfo};
 use crate::error::{ApiError, YmError};
 use crate::offline::{OfflineLibrary, OfflineStore, PLUS_REQUIRED};
 use crate::player::queue::{PlayQueue, RepeatMode};
-use crate::player::{AudioCommand, AudioHandle, FlacBuffer, PlayerEvent};
+use crate::player::{
+    AudioCommand, AudioDeviceList, AudioHandle, FlacBuffer, PlayerEvent, StreamFormat,
+    detect_stream_format, list_output_devices,
+};
 use crate::settings::{AppSettings, DiscordPreferences, PlayerPosition, PlayerSession, SavedWave};
 
 const AUDIO_CACHE_CAPACITY: usize = 8;
@@ -35,11 +37,6 @@ const WEB_WAVE_LIMIT: &str = "Яндекс Музыка ограничила «�
 const WEB_SKIP_LIMIT: &str =
     "Яндекс Музыка ограничила пропуски в «Моей волне». Дождитесь конца трека или попробуйте позже.";
 const LANDING_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
-const RECAP_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
-
-mod story;
-
-pub use story::{StoryAudioMode, StoryPreview};
 
 /// Команды от UI / системных медиа-кнопок к оркестратору приложения.
 #[derive(Debug)]
@@ -86,6 +83,10 @@ pub enum AppCommand {
     SetRepeat(RepeatMode),
     ToggleShuffle,
     SetEqualizer(EqualizerConfig),
+    SetCrossfadeSecs(u8),
+    ListAudioDevices(oneshot::Sender<AudioDeviceList>),
+    SetAudioDevice(Option<String>),
+    ToggleCurrentTrackLike,
     SetDiscordClientId(String),
     SetDiscordPreferences(DiscordPreferences),
     SetWebFreeMode {
@@ -148,25 +149,6 @@ pub enum AppCommand {
     SetOfflineDirectory {
         directory: Option<PathBuf>,
         reply: oneshot::Sender<Result<PathBuf, String>>,
-    },
-    GetYearRecap {
-        uid: u64,
-        force: bool,
-        reply: oneshot::Sender<Result<YearRecap, String>>,
-    },
-    StoryPlaylist {
-        uid: u64,
-        owner: Option<u64>,
-        owner_name: Option<String>,
-        kind: Option<u64>,
-        uuid: Option<String>,
-        reply: oneshot::Sender<Result<Vec<Track>, String>>,
-    },
-    SetStoryAudio {
-        uid: u64,
-        preview: Option<StoryPreview>,
-        mode: StoryAudioMode,
-        resume: bool,
     },
     GetOfflineTracks(oneshot::Sender<Result<OfflineLibrary, String>>),
     DownloadTrackOffline {
@@ -486,6 +468,7 @@ pub enum EngineEvent {
     QueueUpdated {
         tracks: Vec<Track>,
         current_index: Option<usize>,
+        next_track: Option<Track>,
         revision: u64,
     },
     ViewTracksLoaded {
@@ -524,7 +507,6 @@ pub enum EngineEvent {
         request_id: u64,
         feed: LandingFeed,
     },
-    YearRecapLoaded(YearRecap),
     RequestFailed {
         request_id: u64,
         message: String,
@@ -543,10 +525,13 @@ pub enum EngineEvent {
     },
     PlaybackState {
         track: Option<Track>,
+        track_liked: bool,
+        next_track: Option<Track>,
         position: Duration,
         phase: PlaybackPhase,
         play_when_ready: bool,
     },
+    StreamFormat(StreamFormat),
     PlaybackPosition(Duration),
     PlaybackOptions {
         repeat: RepeatMode,
@@ -557,18 +542,6 @@ pub enum EngineEvent {
 }
 
 enum InternalMsg {
-    StoryAudioReady {
-        generation: u64,
-        result: Result<(String, Arc<[u8]>), ApiError>,
-    },
-    StoryAudioEvent {
-        generation: u64,
-        event: PlayerEvent,
-    },
-    RecapReady {
-        account_generation: u64,
-        result: Result<YearRecap, String>,
-    },
     OfflinePlaylistReady {
         owner: u64,
         kind: u64,
@@ -605,6 +578,12 @@ enum InternalMsg {
         track_id: String,
         result: Result<(), String>,
     },
+    TrackLikeToggled {
+        account_generation: u64,
+        track_id: String,
+        liked: bool,
+        result: Result<(), String>,
+    },
     AudioFetched {
         seq: u64,
         cache_generation: u64,
@@ -619,8 +598,8 @@ enum InternalMsg {
     },
     PrefetchReady {
         cache_generation: u64,
-        track_id: String,
-        bytes: Option<Arc<[u8]>>,
+        track: Track,
+        audio: Option<TrackAudio>,
     },
     WaveSettingsWritten {
         filters: WaveFilters,
@@ -653,12 +632,20 @@ struct WaveSession {
     radio_session_id: Option<String>,
 }
 
+struct PreloadedNext {
+    playback_id: u64,
+    track: Track,
+    format: StreamFormat,
+    pending_disk_record: Option<TrackAudio>,
+}
+
 #[derive(Clone)]
 struct TrackAudio {
     bytes: Arc<[u8]>,
     disk_key: AudioCacheKey,
     disk_generation: u64,
     origin: AudioOrigin,
+    format: StreamFormat,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -713,7 +700,7 @@ impl SessionWriter {
     }
 
     fn schedule_full(&self, session: PlayerSession) {
-        let mut pending = self.pending.lock().unwrap();
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         pending.clear = false;
         pending.position = None;
         pending.full = Some(session);
@@ -721,7 +708,7 @@ impl SessionWriter {
     }
 
     fn schedule_position(&self, position: PlayerPosition) {
-        let mut pending = self.pending.lock().unwrap();
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(full) = pending.full.as_mut()
             && full.uid == position.uid
             && full.epoch == position.epoch
@@ -735,7 +722,7 @@ impl SessionWriter {
     }
 
     fn schedule_clear(&self) {
-        let mut pending = self.pending.lock().unwrap();
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         pending.full = None;
         pending.position = None;
         pending.clear = true;
@@ -745,7 +732,7 @@ impl SessionWriter {
     async fn flush(&self) {
         let (tx, rx) = oneshot::channel();
         {
-            let mut pending = self.pending.lock().unwrap();
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             pending.waiters.push(tx);
         }
         self.notify.notify_one();
@@ -757,7 +744,7 @@ impl SessionWriter {
             self.notify.notified().await;
             loop {
                 let (full, position, clear, waiters) = {
-                    let mut pending = self.pending.lock().unwrap();
+                    let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
                     let has_work =
                         pending.full.is_some() || pending.position.is_some() || pending.clear;
                     let waiters = if has_work {
@@ -817,11 +804,19 @@ impl SessionWriter {
 
 async fn download_track(
     api: &YandexMusicClient,
-    track_id: &str,
+    track: &Track,
     quality: AudioQuality,
-) -> Result<Arc<[u8]>, crate::error::ApiError> {
-    let stream = api.get_stream_info(track_id, quality).await?;
-    api.download_audio_stream(&stream).await.map(Arc::from)
+) -> Result<(Arc<[u8]>, StreamFormat), crate::error::ApiError> {
+    let stream = api.get_stream_info(&track.id, quality).await?;
+    let bytes: Arc<[u8]> = api.download_audio_stream(&stream).await?.into();
+    let format = detect_stream_format(
+        &track.id,
+        &bytes,
+        Some(&stream.codec),
+        stream.bitrate_kbps,
+        track.duration_ms,
+    );
+    Ok((bytes, format))
 }
 
 async fn fetch_offline_download(
@@ -928,10 +923,6 @@ impl AudioBytesCache {
         self.map.insert(track_id, bytes);
     }
 
-    fn contains(&self, track_id: &str) -> bool {
-        self.map.contains_key(track_id)
-    }
-
     fn touch(&mut self, track_id: &str) {
         if let Some(pos) = self.order.iter().position(|id| id == track_id) {
             self.order.remove(pos);
@@ -992,7 +983,14 @@ pub fn spawn_engine(settings: AppSettings) -> Result<EngineHandle, YmError> {
 
     let (cmd_tx, cmd_rx) = mpsc::channel::<AppCommand>(64);
     let (ui_tx, _) = broadcast::channel::<EngineEvent>(128);
-    let (audio, audio_evt_rx) = AudioHandle::spawn(settings.equalizer.clone(), settings.volume)?;
+    let (audio, audio_evt_rx) = AudioHandle::spawn(
+        settings.equalizer.clone(),
+        settings.volume,
+        settings.audio_output_device.clone(),
+    )?;
+    let _ = audio.send(AudioCommand::SetCrossfade(Duration::from_secs(u64::from(
+        settings.crossfade_secs,
+    ))));
     let discord = DiscordRpcHandle::spawn(
         DiscordConfig {
             client_id: effective_discord_id,
@@ -1018,7 +1016,6 @@ pub fn spawn_engine(settings: AppSettings) -> Result<EngineHandle, YmError> {
         settings,
         queue: PlayQueue::default(),
         queue_revision: 0,
-        story_audio: story::StoryAudio::default(),
         audio,
         discord,
         ui_tx: ui_tx.clone(),
@@ -1035,7 +1032,11 @@ pub fn spawn_engine(settings: AppSettings) -> Result<EngineHandle, YmError> {
         track_started: false,
         position: Duration::ZERO,
         active_fetch_seq: 0,
+        next_playback_seq: 0,
         active_fetch_task: None,
+        preloaded: None,
+        preloading_track_id: None,
+        next_prefetch_at: None,
         cache: AudioBytesCache::default(),
         cache_generation: 0,
         disk_cache,
@@ -1047,11 +1048,10 @@ pub fn spawn_engine(settings: AppSettings) -> Result<EngineHandle, YmError> {
         buffered_flac_active: false,
         buffered_flac_failed: false,
         load_started_at: None,
+        current_stream_format: None,
+        liked_track_ids: HashSet::new(),
         catalog: HashMap::new(),
         landing_cache: None,
-        recap_cache: None,
-        recap_waiters: Vec::new(),
-        recap_task: None,
         account_generation: 0,
         playlist_write: Arc::new(tokio::sync::Mutex::new(())),
         wave_active: false,
@@ -1092,7 +1092,6 @@ struct AppEngine {
     settings: AppSettings,
     queue: PlayQueue,
     queue_revision: u64,
-    story_audio: story::StoryAudio,
     audio: AudioHandle,
     discord: DiscordRpcHandle,
     ui_tx: broadcast::Sender<EngineEvent>,
@@ -1109,7 +1108,11 @@ struct AppEngine {
     track_started: bool,
     position: Duration,
     active_fetch_seq: u64,
+    next_playback_seq: u64,
     active_fetch_task: Option<JoinHandle<()>>,
+    preloaded: Option<PreloadedNext>,
+    preloading_track_id: Option<String>,
+    next_prefetch_at: Option<tokio::time::Instant>,
     cache: AudioBytesCache,
     cache_generation: u64,
     disk_cache: DiskAudioCache,
@@ -1122,11 +1125,10 @@ struct AppEngine {
     buffered_flac_active: bool,
     buffered_flac_failed: bool,
     load_started_at: Option<Instant>,
+    current_stream_format: Option<StreamFormat>,
+    liked_track_ids: HashSet<String>,
     catalog: HashMap<CatalogSlot, CatalogJob>,
     landing_cache: Option<(Instant, LandingFeed)>,
-    recap_cache: Option<(Instant, YearRecap)>,
-    recap_waiters: Vec<oneshot::Sender<Result<YearRecap, String>>>,
-    recap_task: Option<(u64, JoinHandle<()>)>,
     account_generation: u64,
     playlist_write: Arc<tokio::sync::Mutex<()>>,
     wave_active: bool,
@@ -1184,6 +1186,15 @@ impl AppEngine {
 
             tokio::select! {
                 _ = session_tick.tick() => self.save_session(),
+                _ = async {
+                    match self.next_prefetch_at {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                }, if self.next_prefetch_at.is_some() => {
+                    self.next_prefetch_at = None;
+                    self.maybe_prefetch_next(&internal_tx);
+                }
                 _ = spectrum_tick.tick(), if measuring_spectrum => {
                     let _ = self.ui_tx.send(EngineEvent::WaveSpectrum(self.audio.wave_spectrum()));
                 }
@@ -1230,26 +1241,6 @@ impl AppEngine {
         cmd: AppCommand,
         internal_tx: &mpsc::Sender<InternalMsg>,
     ) -> bool {
-        let changes_playback = matches!(
-            &cmd,
-            AppCommand::Play
-                | AppCommand::Pause
-                | AppCommand::TogglePause
-                | AppCommand::PlayAt(_)
-                | AppCommand::PlayTracks { .. }
-                | AppCommand::Next
-                | AppCommand::Prev
-                | AppCommand::StartMyWave
-                | AppCommand::StartPinnedWave { .. }
-                | AppCommand::SetWaveSettings { .. }
-                | AppCommand::DislikeTrack { .. }
-                | AppCommand::SignOut
-                | AppCommand::SignInWithToken { .. }
-                | AppCommand::Shutdown
-        ) || matches!(&cmd, AppCommand::Catalog { request, .. } if request.slot() == CatalogSlot::Autoplay);
-        if changes_playback {
-            self.clear_story_audio(false, internal_tx);
-        }
         match cmd {
             AppCommand::SignInWithToken {
                 token,
@@ -1275,7 +1266,10 @@ impl AppEngine {
                 self.wave_filters = WaveFilters::default();
                 self.set_wave_active(false);
                 self.clear_cache();
+                self.clear_preload();
                 self.queue = PlayQueue::default();
+                self.liked_track_ids.clear();
+                self.current_stream_format = None;
                 self.resume_point = None;
                 self.session_dirty = false;
                 self.position_dirty = false;
@@ -1331,7 +1325,12 @@ impl AppEngine {
                 self.mark_session_dirty();
                 self.queue.set_tracks(tracks, idx);
                 if idx.is_some() {
-                    self.start_current_track(internal_tx);
+                    self.start_current_track_with_fade(
+                        internal_tx,
+                        Duration::ZERO,
+                        false,
+                        Duration::from_millis(250),
+                    );
                 } else {
                     self.emit_queue();
                     self.stop_playback(PlaybackPhase::Idle);
@@ -1341,6 +1340,8 @@ impl AppEngine {
                 self.queue.insert_next(track.clone());
                 self.mark_session_dirty();
                 self.emit_queue();
+                self.emit_playback();
+                self.refresh_preload(internal_tx);
                 let _ = self.ui_tx.send(EngineEvent::Info(format!(
                     "Добавлено в очередь: {}",
                     track.title
@@ -1356,7 +1357,12 @@ impl AppEngine {
             AppCommand::PlayAt(index) => {
                 self.cancel_catalog_request(CatalogSlot::Autoplay);
                 if self.queue.select(index).is_some() {
-                    self.start_current_track(internal_tx);
+                    self.start_current_track_with_fade(
+                        internal_tx,
+                        Duration::ZERO,
+                        false,
+                        Duration::from_millis(250),
+                    );
                 }
             }
             AppCommand::Play => self.set_playing(true, internal_tx),
@@ -1433,7 +1439,12 @@ impl AppEngine {
             AppCommand::Prev => {
                 self.cancel_catalog_request(CatalogSlot::Autoplay);
                 if self.queue.prev(self.wave_active).is_some() {
-                    self.start_current_track(internal_tx);
+                    self.start_current_track_with_fade(
+                        internal_tx,
+                        Duration::ZERO,
+                        false,
+                        Duration::from_millis(250),
+                    );
                 }
             }
             AppCommand::Seek(pos) => self.seek(pos),
@@ -1449,7 +1460,6 @@ impl AppEngine {
             AppCommand::SetVolume(vol) => {
                 self.settings.volume = vol.clamp(0.0, 2.0);
                 self.settings.save();
-                self.set_story_volume(self.settings.volume);
                 if let Err(err) = self
                     .audio
                     .send(AudioCommand::SetVolume(self.settings.volume))
@@ -1461,14 +1471,17 @@ impl AppEngine {
                 self.queue.set_repeat(mode);
                 self.mark_session_dirty();
                 self.emit_playback_options();
+                self.emit_queue();
+                self.emit_playback();
+                self.refresh_preload(internal_tx);
             }
             AppCommand::ToggleShuffle => {
                 if !self.wave_active {
                     self.queue.toggle_shuffle();
                     self.mark_session_dirty();
-                    if matches!(self.phase, PlaybackPhase::Playing | PlaybackPhase::Paused) {
-                        self.maybe_prefetch_next(internal_tx);
-                    }
+                    self.emit_queue();
+                    self.emit_playback();
+                    self.refresh_preload(internal_tx);
                 }
                 self.emit_playback_options();
             }
@@ -1479,6 +1492,77 @@ impl AppEngine {
                 let _ = self
                     .ui_tx
                     .send(EngineEvent::SettingsUpdated(self.settings.clone()));
+            }
+            AppCommand::SetCrossfadeSecs(secs) => {
+                let normalized = crate::settings::normalize_crossfade_secs(secs);
+                self.settings.crossfade_secs = normalized;
+                self.settings.save();
+                let _ = self
+                    .audio
+                    .send(AudioCommand::SetCrossfade(Duration::from_secs(u64::from(
+                        normalized,
+                    ))));
+                let _ = self
+                    .ui_tx
+                    .send(EngineEvent::SettingsUpdated(self.settings.clone()));
+            }
+            AppCommand::ListAudioDevices(reply) => {
+                tokio::spawn(async move {
+                    let list = tokio::task::spawn_blocking(list_output_devices)
+                        .await
+                        .unwrap_or_default();
+                    let _ = reply.send(list);
+                });
+            }
+            AppCommand::SetAudioDevice(device_name) => {
+                let normalized = device_name
+                    .map(|name| name.trim().to_owned())
+                    .filter(|name| !name.is_empty());
+                self.settings.audio_output_device = normalized.clone();
+                self.settings.save();
+                if let Err(err) = self.audio.send(AudioCommand::SetOutputDevice(normalized)) {
+                    self.emit_err(err.to_string());
+                }
+                let _ = self
+                    .ui_tx
+                    .send(EngineEvent::SettingsUpdated(self.settings.clone()));
+            }
+            AppCommand::ToggleCurrentTrackLike => {
+                let (Some(api), Some(track)) = (self.api.clone(), self.queue.current()) else {
+                    return true;
+                };
+                let Some(uid) = self.uid else {
+                    return true;
+                };
+                let track_id = track.id.clone();
+                let liked = !self.liked_track_ids.contains(&track_id);
+                let generation = self.account_generation;
+                let tx = internal_tx.clone();
+                tokio::spawn(async move {
+                    let result = if liked {
+                        api.like_track(uid, &track_id).await
+                    } else {
+                        api.unlike_track(uid, &track_id).await
+                    };
+                    let mapped = match result {
+                        Ok(true) => Ok(()),
+                        Ok(false) => Err(if liked {
+                            "Не удалось поставить лайк"
+                        } else {
+                            "Не удалось снять лайк"
+                        }
+                        .into()),
+                        Err(err) => Err(err.to_string()),
+                    };
+                    let _ = tx
+                        .send(InternalMsg::TrackLikeToggled {
+                            account_generation: generation,
+                            track_id,
+                            liked,
+                            result: mapped,
+                        })
+                        .await;
+                });
             }
             AppCommand::SetDiscordClientId(id) => {
                 self.settings.discord_client_id = id;
@@ -1510,6 +1594,8 @@ impl AppEngine {
                 self.settings.quality = q;
                 self.settings.save();
                 self.clear_cache();
+                self.clear_preload();
+                self.refresh_preload(internal_tx);
                 let _ = self
                     .ui_tx
                     .send(EngineEvent::SettingsUpdated(self.settings.clone()));
@@ -1593,6 +1679,11 @@ impl AppEngine {
                 };
                 let result = match result {
                     Ok(true) => {
+                        if liked {
+                            self.liked_track_ids.insert(track_id.clone());
+                        } else {
+                            self.liked_track_ids.remove(&track_id);
+                        }
                         let _ = self
                             .ui_tx
                             .send(EngineEvent::TrackLikeUpdated { track_id, liked });
@@ -1731,61 +1822,6 @@ impl AppEngine {
                 let result = self.set_offline_directory(directory).await;
                 let _ = reply.send(result);
             }
-            AppCommand::GetYearRecap { uid, force, reply } => {
-                if self.uid != Some(uid) {
-                    let _ = reply.send(Err("Аккаунт не авторизован".into()));
-                    return true;
-                }
-                if !force
-                    && let Some((_, recap)) = self
-                        .recap_cache
-                        .as_ref()
-                        .filter(|(loaded, _)| loaded.elapsed() < RECAP_CACHE_TTL)
-                {
-                    let _ = reply.send(Ok(recap.clone()));
-                    return true;
-                }
-                if self.offline_mode {
-                    let _ = reply.send(Err("Итоги года недоступны в офлайн-режиме".into()));
-                    return true;
-                }
-                self.recap_waiters.push(reply);
-                self.ensure_recap_fetch(force, internal_tx);
-            }
-            AppCommand::StoryPlaylist {
-                uid,
-                owner,
-                owner_name,
-                kind,
-                uuid,
-                reply,
-            } => {
-                let Some(api) = self.api.clone().filter(|_| self.uid == Some(uid)) else {
-                    let _ = reply.send(Err("Аккаунт не авторизован".into()));
-                    return true;
-                };
-                tokio::spawn(async move {
-                    let result = api
-                        .get_recap_playlist_tracks(
-                            owner,
-                            owner_name.as_deref(),
-                            kind,
-                            uuid.as_deref(),
-                        )
-                        .await;
-                    let _ = reply.send(result.map_err(|error| format!("{error:#}")));
-                });
-            }
-            AppCommand::SetStoryAudio {
-                uid,
-                preview,
-                mode,
-                resume,
-            } => {
-                if self.uid == Some(uid) {
-                    self.set_story_audio(preview, mode, resume, internal_tx);
-                }
-            }
             AppCommand::GetOfflineTracks(reply) => {
                 if self.is_web_free_mode() {
                     let _ = reply.send(Ok(OfflineLibrary::default()));
@@ -1878,15 +1914,15 @@ impl AppEngine {
                     }
                     self.emit_queue();
                     self.emit_playback();
+                    if let Some(format) = &self.current_stream_format
+                        && self.queue.current().is_some_and(|t| t.id == format.track_id)
+                    {
+                        let _ = self.ui_tx.send(EngineEvent::StreamFormat(format.clone()));
+                    }
                     for job in self.catalog.values() {
                         if let Some(event) = &job.event {
                             let _ = self.ui_tx.send(event.clone());
                         }
-                    }
-                    if let Some((_, recap)) = &self.recap_cache {
-                        let _ = self
-                            .ui_tx
-                            .send(EngineEvent::YearRecapLoaded(recap.clone()));
                     }
                 } else {
                     let _ = self.ui_tx.send(EngineEvent::SignedOut);
@@ -1906,63 +1942,9 @@ impl AppEngine {
 
     fn clear_catalog(&mut self) {
         self.landing_cache = None;
-        self.recap_cache = None;
-        if let Some((_, task)) = self.recap_task.take() {
-            task.abort();
-        }
-        for waiter in self.recap_waiters.drain(..) {
-            let _ = waiter.send(Err("Сессия пользователя изменена".into()));
-        }
         for (_, job) in self.catalog.drain() {
             job.task.abort();
         }
-    }
-
-    fn ensure_recap_fetch(&mut self, force: bool, internal_tx: &mpsc::Sender<InternalMsg>) {
-        if self.offline_mode {
-            return;
-        }
-        let Some(api) = self.api.clone() else {
-            return;
-        };
-        if force {
-            self.recap_cache = None;
-            if let Some((_, task)) = self.recap_task.take() {
-                task.abort();
-            }
-        } else if self
-            .recap_cache
-            .as_ref()
-            .is_some_and(|(loaded, _)| loaded.elapsed() < RECAP_CACHE_TTL)
-        {
-            return;
-        }
-        let account_generation = self.account_generation;
-        if self
-            .recap_task
-            .as_ref()
-            .is_some_and(|(generation, _)| *generation == account_generation)
-        {
-            return;
-        }
-        let campaign_hint = self
-            .landing_cache
-            .as_ref()
-            .and_then(|(_, feed)| feed.recap_campaign().map(str::to_owned));
-        let tx = internal_tx.clone();
-        let task = tokio::spawn(async move {
-            let result = api
-                .get_year_recap(campaign_hint.as_deref())
-                .await
-                .map_err(|err| err.to_string());
-            let _ = tx
-                .send(InternalMsg::RecapReady {
-                    account_generation,
-                    result,
-                })
-                .await;
-        });
-        self.recap_task = Some((account_generation, task));
     }
 
     fn start_catalog_request(
@@ -2124,9 +2106,6 @@ impl AppEngine {
         });
         if account_changed {
             self.restore_session(uid, internal_tx);
-        }
-        if !offline {
-            self.ensure_recap_fetch(false, internal_tx);
         }
     }
 
@@ -2486,11 +2465,16 @@ impl AppEngine {
         self.session_writer.flush().await;
     }
 
+    fn allocate_playback_id(&mut self) -> u64 {
+        self.next_playback_seq = self.next_playback_seq.wrapping_add(1).max(1);
+        self.next_playback_seq
+    }
+
     fn invalidate_audio_load(&mut self) {
         if let Some(task) = self.active_fetch_task.take() {
             task.abort();
         }
-        self.active_fetch_seq = self.active_fetch_seq.wrapping_add(1);
+        self.active_fetch_seq = self.allocate_playback_id();
         self.web_skip_pending = None;
         self.pending_disk_record = None;
         self.buffered_audio = None;
@@ -2500,10 +2484,13 @@ impl AppEngine {
         self.audio_load_sent = false;
         self.restoring_track = false;
         self.track_started = false;
+        self.next_prefetch_at = None;
+        self.current_stream_format = None;
     }
 
     fn stop_playback(&mut self, phase: PlaybackPhase) {
         self.invalidate_audio_load();
+        self.clear_preload();
         self.phase = phase;
         self.position = Duration::ZERO;
         let _ = self.audio.send(AudioCommand::Stop);
@@ -2516,8 +2503,16 @@ impl AppEngine {
             PlaybackPhase::Idle | PlaybackPhase::WaitingForWave => None,
             _ => self.queue.current().cloned(),
         };
+        let track_liked = track
+            .as_ref()
+            .is_some_and(|t| self.liked_track_ids.contains(&t.id));
+        let next_track = track
+            .as_ref()
+            .and_then(|_| self.queue.peek_next(self.wave_active).cloned());
         let _ = self.ui_tx.send(EngineEvent::PlaybackState {
             track,
+            track_liked,
+            next_track,
             position: self.position,
             phase: self.phase,
             play_when_ready: self.play_when_ready,
@@ -2536,6 +2531,7 @@ impl AppEngine {
         let _ = self.ui_tx.send(EngineEvent::QueueUpdated {
             tracks: self.queue.tracks().to_vec(),
             current_index: self.queue.current_index(),
+            next_track: self.queue.peek_next(self.wave_active).cloned(),
             revision: self.queue_revision,
         });
     }
@@ -2582,7 +2578,8 @@ impl AppEngine {
                     self.stop_playback(PlaybackPhase::Idle);
                 }
             } else if matches!(self.phase, PlaybackPhase::Playing | PlaybackPhase::Paused) {
-                self.maybe_prefetch_next(internal_tx);
+                self.emit_playback();
+                self.refresh_preload(internal_tx);
             }
         }
     }
@@ -2646,8 +2643,49 @@ impl AppEngine {
     }
 
     fn advance(&mut self, automatic: bool, internal_tx: &mpsc::Sender<InternalMsg>) {
-        if self.queue.next(automatic, self.wave_active).is_some() {
-            self.start_current_track(internal_tx);
+        let fade_out = if automatic {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(250)
+        };
+        if let Some(next_track) = self.queue.next(automatic, self.wave_active).cloned() {
+            if !automatic
+                && !self.restoring_track
+                && let Some(preloaded) = self
+                    .preloaded
+                    .take()
+                    .filter(|item| item.track.id == next_track.id)
+            {
+                self.invalidate_audio_load();
+                self.active_fetch_seq = preloaded.playback_id;
+                self.pending_disk_record = preloaded.pending_disk_record;
+                self.current_stream_format = Some(preloaded.format.clone());
+                self.load_started_at = Some(Instant::now());
+                self.position = Duration::ZERO;
+                self.phase = PlaybackPhase::Loading;
+                self.play_when_ready = true;
+                self.note_position();
+                self.mark_session_dirty();
+                self.emit_queue();
+                self.emit_playback();
+                let _ = self.ui_tx.send(EngineEvent::StreamFormat(preloaded.format));
+                self.sync_discord();
+                match self.audio.send(AudioCommand::PromotePreloaded {
+                    playback_id: preloaded.playback_id,
+                    fade_out,
+                }) {
+                    Ok(()) => {
+                        self.audio_load_sent = true;
+                    }
+                    Err(err) => {
+                        self.phase = PlaybackPhase::Error;
+                        self.emit_playback();
+                        self.emit_err(err.to_string());
+                    }
+                }
+                return;
+            }
+            self.start_current_track_with_fade(internal_tx, Duration::ZERO, false, fade_out);
         } else if self.wave_active {
             if self.phase != PlaybackPhase::WaitingForWave {
                 self.emit_queue();
@@ -2670,11 +2708,24 @@ impl AppEngine {
         position: Duration,
         restore_paused: bool,
     ) {
+        self.start_current_track_with_fade(internal_tx, position, restore_paused, Duration::ZERO);
+    }
+
+    fn start_current_track_with_fade(
+        &mut self,
+        internal_tx: &mpsc::Sender<InternalMsg>,
+        position: Duration,
+        restore_paused: bool,
+        fade_out: Duration,
+    ) {
         let (Some(_), Some(track)) = (self.uid, self.queue.current().cloned()) else {
             return;
         };
 
+        let should_fade =
+            !restore_paused && !fade_out.is_zero() && self.phase == PlaybackPhase::Playing;
         self.invalidate_audio_load();
+        self.clear_preload();
         self.load_started_at = Some(Instant::now());
         self.position = position;
         self.phase = if restore_paused {
@@ -2689,7 +2740,12 @@ impl AppEngine {
         self.emit_queue();
         self.emit_playback();
         self.sync_discord();
-        if let Err(err) = self.audio.send(AudioCommand::Stop) {
+        let stop_cmd = if should_fade {
+            AudioCommand::FadeOutStop(fade_out)
+        } else {
+            AudioCommand::Stop
+        };
+        if let Err(err) = self.audio.send(stop_cmd) {
             self.phase = PlaybackPhase::Error;
             self.emit_playback();
             self.emit_err(err.to_string());
@@ -2729,19 +2785,40 @@ impl AppEngine {
                         return Err(ApiError::WebTrackUnavailable);
                     }
                     let stream = api.get_web_stream_info(&track.id).await?;
-                    let bytes = api.download_audio_bytes(&stream.url).await?;
-                    return Ok((Arc::from(bytes), AudioOrigin::Web, false));
+                    let bytes: Arc<[u8]> = Arc::from(api.download_audio_bytes(&stream.url).await?);
+                    let format = detect_stream_format(
+                        &track.id,
+                        &bytes,
+                        Some(&stream.codec),
+                        stream.bitrate_kbps,
+                        track.duration_ms,
+                    );
+                    return Ok((bytes, AudioOrigin::Web, false, format));
                 }
                 if check_offline {
                     let id = track.id.clone();
                     if let Ok(Some(bytes)) =
                         tokio::task::spawn_blocking(move || offline.read(uid, &id)).await
                     {
-                        return Ok((bytes, AudioOrigin::Offline, false));
+                        let format = detect_stream_format(
+                            &track.id,
+                            &bytes,
+                            None,
+                            None,
+                            track.duration_ms,
+                        );
+                        return Ok((bytes, AudioOrigin::Offline, false, format));
                     }
                 }
                 if let Some(bytes) = cached_bytes {
-                    return Ok((bytes, AudioOrigin::Other, false));
+                    let format = detect_stream_format(
+                        &track.id,
+                        &bytes,
+                        None,
+                        None,
+                        track.duration_ms,
+                    );
+                    return Ok((bytes, AudioOrigin::Other, false, format));
                 }
                 if let Some(failed) =
                     failed_local.filter(|audio| audio.origin == AudioOrigin::DiskCache)
@@ -2759,7 +2836,14 @@ impl AppEngine {
                     .ok()
                     .flatten()
                 {
-                    return Ok((bytes, AudioOrigin::DiskCache, false));
+                    let format = detect_stream_format(
+                        &track.id,
+                        &bytes,
+                        None,
+                        None,
+                        track.duration_ms,
+                    );
+                    return Ok((bytes, AudioOrigin::DiskCache, false, format));
                 }
                 let started = Instant::now();
                 let stream = api.get_stream_info(&track.id, quality).await?;
@@ -2773,6 +2857,13 @@ impl AppEngine {
                         .is_ok()
                     })
                     .await?;
+                let format = detect_stream_format(
+                    &track.id,
+                    &bytes,
+                    Some(&stream.codec),
+                    stream.bitrate_kbps,
+                    track.duration_ms,
+                );
                 info!(
                     codec = %stream.codec,
                     download_ms = started.elapsed().as_millis() as u64,
@@ -2780,11 +2871,11 @@ impl AppEngine {
                     streamed,
                     "загрузка сетевого трека завершена"
                 );
-                Ok::<_, ApiError>((bytes, AudioOrigin::Other, streamed))
+                Ok::<_, ApiError>((bytes, AudioOrigin::Other, streamed, format))
             }
             .await;
             let event = match bytes {
-                Ok((bytes, origin, streamed)) => InternalMsg::AudioFetched {
+                Ok((bytes, origin, streamed, format)) => InternalMsg::AudioFetched {
                     seq,
                     cache_generation,
                     track,
@@ -2794,6 +2885,7 @@ impl AppEngine {
                         disk_key,
                         disk_generation,
                         origin,
+                        format,
                     },
                 },
                 Err(error) => InternalMsg::FetchFailed {
@@ -2819,11 +2911,15 @@ impl AppEngine {
             bytes: audio.bytes.clone(),
             start_paused: !self.play_when_ready,
             start_position: self.position,
+            duration_hint: track.duration_ms.map(Duration::from_millis),
         };
         match self.audio.send(command) {
             Ok(()) => {
                 self.audio_load_sent = true;
+                let format = audio.format.clone();
+                self.current_stream_format = Some(format.clone());
                 self.pending_disk_record = (audio.origin != AudioOrigin::Web).then_some(audio);
+                let _ = self.ui_tx.send(EngineEvent::StreamFormat(format));
             }
             Err(err) => {
                 self.phase = PlaybackPhase::Error;
@@ -2857,10 +2953,115 @@ impl AppEngine {
         });
     }
 
-    fn maybe_prefetch_next(&mut self, internal_tx: &mpsc::Sender<InternalMsg>) {
-        if self.is_web_free_mode() {
+    fn clear_preload(&mut self) {
+        self.preloaded = None;
+        self.preloading_track_id = None;
+        self.next_prefetch_at = None;
+        let _ = self.audio.send(AudioCommand::ClearPreload);
+    }
+
+    fn refresh_preload(&mut self, internal_tx: &mpsc::Sender<InternalMsg>) {
+        let desired_id = self
+            .queue
+            .peek_next(self.wave_active)
+            .map(|track| track.id.clone());
+        if let Some(ref preloaded) = self.preloaded
+            && desired_id.as_deref() != Some(preloaded.track.id.as_str())
+        {
+            self.clear_preload();
+        } else if desired_id.is_none() {
+            self.clear_preload();
+            return;
+        } else if self.preloading_track_id.is_some()
+            && self.preloading_track_id != desired_id
+        {
+            self.preloading_track_id = None;
+            self.next_prefetch_at = None;
+        }
+        if self.phase == PlaybackPhase::Playing {
+            self.schedule_next_prefetch(self.position, internal_tx);
+        }
+    }
+
+    fn schedule_next_prefetch(
+        &mut self,
+        position: Duration,
+        internal_tx: &mpsc::Sender<InternalMsg>,
+    ) {
+        if self.phase != PlaybackPhase::Playing {
+            self.next_prefetch_at = None;
             return;
         }
+        let Some(next_track) = self.queue.peek_next(self.wave_active) else {
+            self.next_prefetch_at = None;
+            return;
+        };
+        if self
+            .preloaded
+            .as_ref()
+            .is_some_and(|p| p.track.id == next_track.id)
+            || self.preloading_track_id.as_deref() == Some(next_track.id.as_str())
+        {
+            self.next_prefetch_at = None;
+            return;
+        }
+        let near_end = self
+            .queue
+            .current()
+            .and_then(|t| t.duration_ms)
+            .is_some_and(|ms| {
+                Duration::from_millis(ms).saturating_sub(position) <= Duration::from_secs(20)
+            });
+        let delay_threshold = Duration::from_secs(4);
+        if near_end || position >= delay_threshold {
+            self.next_prefetch_at = None;
+            self.maybe_prefetch_next(internal_tx);
+        } else {
+            let remaining_delay = delay_threshold.saturating_sub(position);
+            self.next_prefetch_at = Some(tokio::time::Instant::now() + remaining_delay);
+        }
+    }
+
+    fn install_preloaded_next(&mut self, track: Track, audio: TrackAudio) {
+        if self
+            .queue
+            .peek_next(self.wave_active)
+            .is_none_or(|next| next.id != track.id)
+        {
+            return;
+        }
+        if self
+            .preloaded
+            .as_ref()
+            .is_some_and(|item| item.track.id == track.id)
+        {
+            return;
+        }
+        let playback_id = self.allocate_playback_id();
+        let bytes = audio.bytes.clone();
+        let format = audio.format.clone();
+        let duration_hint = track.duration_ms.map(Duration::from_millis);
+        let pending_disk_record = (audio.origin == AudioOrigin::Other).then_some(audio);
+        if self
+            .audio
+            .send(AudioCommand::PreloadNext {
+                playback_id,
+                track_id: track.id.clone(),
+                bytes,
+                duration_hint,
+            })
+            .is_ok()
+        {
+            self.preloaded = Some(PreloadedNext {
+                playback_id,
+                track,
+                format,
+                pending_disk_record,
+            });
+        }
+    }
+
+    fn maybe_prefetch_next(&mut self, internal_tx: &mpsc::Sender<InternalMsg>) {
         let (Some(api), Some(uid), Some(next_track)) = (
             self.api.clone(),
             self.uid,
@@ -2868,40 +3069,138 @@ impl AppEngine {
         ) else {
             return;
         };
-        if self.cache.contains(&next_track.id) || self.cache.in_flight.contains_key(&next_track.id)
+        if self
+            .preloaded
+            .as_ref()
+            .is_some_and(|p| p.track.id == next_track.id)
         {
             return;
         }
-        if self
-            .account
-            .as_ref()
-            .is_some_and(|account| account.has_plus)
-            && self.offline.contains(uid, &next_track.id)
+        if self.preloading_track_id.as_deref() == Some(next_track.id.as_str()) {
+            return;
+        }
+        let web_mode = self.is_web_free_mode();
+        if !web_mode
+            && let Some(bytes) = self.cache.get(&next_track.id)
         {
+            let format = detect_stream_format(
+                &next_track.id,
+                &bytes,
+                None,
+                None,
+                next_track.duration_ms,
+            );
+            let audio = TrackAudio {
+                bytes,
+                disk_key: AudioCacheKey::new(uid, &next_track.id, self.settings.quality),
+                disk_generation: self.disk_cache.generation(),
+                origin: AudioOrigin::DiskCache,
+                format,
+            };
+            self.install_preloaded_next(next_track, audio);
+            return;
+        }
+        if self.cache.in_flight.contains_key(&next_track.id) {
+            self.preloading_track_id = Some(next_track.id);
             return;
         }
         let track_id = next_track.id.clone();
-        let prefetch_id = track_id.clone();
+        self.preloading_track_id = Some(track_id.clone());
         let quality = self.settings.quality;
         let cache_generation = self.cache_generation;
         let disk_cache = self.disk_cache.clone();
         let disk_key = AudioCacheKey::new(uid, &track_id, quality);
+        let disk_generation = disk_cache.generation();
+        let offline = self.offline.clone();
+        let check_offline = !web_mode
+            && self
+                .account
+                .as_ref()
+                .is_some_and(|account| account.has_plus)
+            && offline.contains(uid, &track_id);
         let tx = internal_tx.clone();
+        let prefetch_track = next_track.clone();
         let task = tokio::spawn(async move {
-            let bytes = if disk_cache.contains(disk_key).await {
-                None
-            } else {
-                download_track(&api, &track_id, quality).await.ok()
-            };
+            let loaded = async {
+                if web_mode {
+                    if prefetch_track.available == Some(false) {
+                        return None;
+                    }
+                    let stream = api.get_web_stream_info(&track_id).await.ok()?;
+                    let bytes: Arc<[u8]> = Arc::from(api.download_audio_bytes(&stream.url).await.ok()?);
+                    let format = detect_stream_format(
+                        &track_id,
+                        &bytes,
+                        Some(&stream.codec),
+                        stream.bitrate_kbps,
+                        prefetch_track.duration_ms,
+                    );
+                    return Some(TrackAudio {
+                        bytes,
+                        disk_key,
+                        disk_generation,
+                        origin: AudioOrigin::Web,
+                        format,
+                    });
+                }
+                if check_offline {
+                    let id = track_id.clone();
+                    if let Ok(Some(bytes)) =
+                        tokio::task::spawn_blocking(move || offline.read(uid, &id)).await
+                    {
+                        let format = detect_stream_format(
+                            &track_id,
+                            &bytes,
+                            None,
+                            None,
+                            prefetch_track.duration_ms,
+                        );
+                        return Some(TrackAudio {
+                            bytes,
+                            disk_key,
+                            disk_generation,
+                            origin: AudioOrigin::Offline,
+                            format,
+                        });
+                    }
+                }
+                if let Ok(Some(bytes)) = disk_cache.read(disk_key.clone()).await {
+                    let format = detect_stream_format(
+                        &track_id,
+                        &bytes,
+                        None,
+                        None,
+                        prefetch_track.duration_ms,
+                    );
+                    return Some(TrackAudio {
+                        bytes,
+                        disk_key,
+                        disk_generation,
+                        origin: AudioOrigin::DiskCache,
+                        format,
+                    });
+                }
+                download_track(&api, &prefetch_track, quality)
+                    .await
+                    .ok()
+                    .map(|(bytes, format)| TrackAudio {
+                        bytes,
+                        disk_key,
+                        disk_generation,
+                        origin: AudioOrigin::Other,
+                        format,
+                    })
+            }
+            .await;
             let _ = tx
                 .send(InternalMsg::PrefetchReady {
                     cache_generation,
-                    track_id,
-                    bytes,
+                    track: prefetch_track,
+                    audio: loaded,
                 })
                 .await;
         });
-        self.cache.in_flight.insert(prefetch_id, task);
+        self.cache.in_flight.insert(next_track.id, task);
     }
 
     fn set_wave_active(&mut self, active: bool) {
@@ -3222,39 +3521,6 @@ impl AppEngine {
         internal_tx: &mpsc::Sender<InternalMsg>,
     ) {
         match msg {
-            InternalMsg::StoryAudioReady { generation, result } => {
-                self.story_audio_ready(generation, result, internal_tx)
-            }
-            InternalMsg::StoryAudioEvent { generation, event } => {
-                self.story_audio_event(generation, event, internal_tx)
-            }
-            InternalMsg::RecapReady {
-                account_generation,
-                result,
-            } => {
-                if account_generation != self.account_generation {
-                    for waiter in self.recap_waiters.drain(..) {
-                        let _ = waiter.send(Err("Сессия пользователя изменена".into()));
-                    }
-                    return;
-                }
-                if self
-                    .recap_task
-                    .as_ref()
-                    .is_some_and(|(generation, _)| *generation == account_generation)
-                {
-                    self.recap_task = None;
-                }
-                if let Ok(recap) = &result {
-                    self.recap_cache = Some((Instant::now(), recap.clone()));
-                    let _ = self
-                        .ui_tx
-                        .send(EngineEvent::YearRecapLoaded(recap.clone()));
-                }
-                for waiter in self.recap_waiters.drain(..) {
-                    let _ = waiter.send(result.clone());
-                }
-            }
             InternalMsg::OfflinePlaylistReady {
                 owner,
                 kind,
@@ -3382,6 +3648,14 @@ impl AppEngine {
                     self.queue.set_tracks(tracks.clone(), Some(0));
                     self.start_current_track(internal_tx);
                 }
+                if let EngineEvent::ViewTracksLoaded { source, tracks, .. } = &event
+                    && source == "liked"
+                {
+                    self.liked_track_ids = tracks.iter().map(|t| t.id.clone()).collect();
+                    if self.queue.current().is_some() {
+                        self.emit_playback();
+                    }
+                }
                 let _ = self.ui_tx.send(event);
             }
             InternalMsg::PlaylistChanged {
@@ -3422,6 +3696,7 @@ impl AppEngine {
                 }
                 match result {
                     Ok(()) => {
+                        self.liked_track_ids.remove(&track_id);
                         let _ = self.ui_tx.send(EngineEvent::TrackLikeUpdated {
                             track_id,
                             liked: false,
@@ -3429,6 +3704,29 @@ impl AppEngine {
                         let _ = self
                             .ui_tx
                             .send(EngineEvent::Info("Дизлайк сохранён".into()));
+                    }
+                    Err(error) => self.emit_err(error),
+                }
+            }
+            InternalMsg::TrackLikeToggled {
+                account_generation,
+                track_id,
+                liked,
+                result,
+            } => {
+                if account_generation != self.account_generation {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        if liked {
+                            self.liked_track_ids.insert(track_id.clone());
+                        } else {
+                            self.liked_track_ids.remove(&track_id);
+                        }
+                        let _ = self
+                            .ui_tx
+                            .send(EngineEvent::TrackLikeUpdated { track_id, liked });
                     }
                     Err(error) => self.emit_err(error),
                 }
@@ -3450,6 +3748,9 @@ impl AppEngine {
                 }
                 self.active_fetch_task = None;
                 if streamed && !self.buffered_flac_failed {
+                    let format = audio.format.clone();
+                    self.current_stream_format = Some(format.clone());
+                    let _ = self.ui_tx.send(EngineEvent::StreamFormat(format));
                     if audio.origin == AudioOrigin::Other {
                         self.record_audio(audio.clone(), Some(track));
                     }
@@ -3467,28 +3768,51 @@ impl AppEngine {
                 if seq != self.active_fetch_seq {
                     return;
                 }
+                let duration_hint = self
+                    .queue
+                    .current()
+                    .filter(|t| t.id == track_id)
+                    .and_then(|t| t.duration_ms)
+                    .map(Duration::from_millis);
                 self.audio_load_sent = self
                     .audio
                     .send(AudioCommand::LoadBufferedFlac {
                         playback_id: seq,
-                        track_id,
+                        track_id: track_id.clone(),
                         buffer,
                         start_paused: !self.play_when_ready,
                         start_position: self.position,
+                        duration_hint,
                     })
                     .is_ok();
+                if self.audio_load_sent {
+                    let format = StreamFormat {
+                        track_id,
+                        codec: "FLAC".to_owned(),
+                        bitrate_kbps: None,
+                        lossless: true,
+                    };
+                    self.current_stream_format = Some(format.clone());
+                    let _ = self.ui_tx.send(EngineEvent::StreamFormat(format));
+                }
                 self.buffered_flac_failed = !self.audio_load_sent;
                 self.buffered_flac_active = self.audio_load_sent;
             }
             InternalMsg::PrefetchReady {
                 cache_generation,
-                track_id,
-                bytes,
+                track,
+                audio,
             } => {
                 if cache_generation == self.cache_generation {
-                    self.cache.in_flight.remove(&track_id);
-                    if let Some(bytes) = bytes {
-                        self.cache.insert(track_id, bytes);
+                    self.cache.in_flight.remove(&track.id);
+                    if self.preloading_track_id.as_deref() == Some(track.id.as_str()) {
+                        self.preloading_track_id = None;
+                    }
+                    if let Some(audio) = audio {
+                        if matches!(audio.origin, AudioOrigin::DiskCache | AudioOrigin::Other) {
+                            self.cache.insert(track.id.clone(), audio.bytes.clone());
+                        }
+                        self.install_preloaded_next(track, audio);
                     }
                 }
             }
@@ -3566,6 +3890,8 @@ impl AppEngine {
                                 self.advance(false, internal_tx);
                             } else {
                                 self.emit_queue();
+                                self.emit_playback();
+                                self.refresh_preload(internal_tx);
                             }
                         } else if self.phase == PlaybackPhase::WaitingForWave {
                             if self.is_web_free_mode() {
@@ -3681,8 +4007,82 @@ impl AppEngine {
                 }
                 self.emit_playback();
                 self.sync_discord();
-                self.maybe_prefetch_next(internal_tx);
+                self.schedule_next_prefetch(position, internal_tx);
                 self.maybe_refill_wave(internal_tx);
+            }
+            PlayerEvent::Crossfaded {
+                outgoing_playback_id,
+                new_playback_id,
+                position,
+                is_paused,
+            } if outgoing_playback_id == self.active_fetch_seq => {
+                if let Some(track) = self.queue.current().cloned() {
+                    let played = track
+                        .duration_ms
+                        .map_or(self.position.as_secs_f64(), |ms| ms as f64 / 1000.0);
+                    self.send_track_feedback("trackFinished", &track, Some(played));
+                }
+                let matched = self
+                    .preloaded
+                    .take()
+                    .filter(|item| item.playback_id == new_playback_id);
+                if self.queue.next(true, self.wave_active).is_none() {
+                    self.emit_queue();
+                    self.stop_playback(if self.wave_active {
+                        PlaybackPhase::WaitingForWave
+                    } else {
+                        PlaybackPhase::Idle
+                    });
+                    self.maybe_refill_wave(internal_tx);
+                    return;
+                }
+                if let Some(preloaded) = matched
+                    && self
+                        .queue
+                        .current()
+                        .is_some_and(|current| current.id == preloaded.track.id)
+                {
+                    if let Some(task) = self.active_fetch_task.take() {
+                        task.abort();
+                    }
+                    self.active_fetch_seq = new_playback_id;
+                    self.audio_load_sent = false;
+                    self.buffered_flac_active = false;
+                    self.buffered_flac_failed = false;
+                    self.buffered_audio = None;
+                    self.pending_disk_record = None;
+                    self.load_started_at = None;
+                    self.restoring_track = false;
+                    self.track_started = false;
+                    self.web_skip_pending = None;
+                    if let Some(audio) = preloaded
+                        .pending_disk_record
+                        .filter(|audio| audio.origin == AudioOrigin::Other)
+                    {
+                        self.record_audio(audio, None);
+                    }
+                    self.position = position;
+                    self.note_position();
+                    self.mark_session_dirty();
+                    self.phase = if is_paused {
+                        PlaybackPhase::Paused
+                    } else {
+                        PlaybackPhase::Playing
+                    };
+                    self.play_when_ready = !is_paused;
+                    self.current_stream_format = Some(preloaded.format.clone());
+                    if !is_paused {
+                        self.report_track_started();
+                    }
+                    self.emit_queue();
+                    self.emit_playback();
+                    let _ = self.ui_tx.send(EngineEvent::StreamFormat(preloaded.format));
+                    self.sync_discord();
+                    self.schedule_next_prefetch(position, internal_tx);
+                    self.maybe_refill_wave(internal_tx);
+                } else {
+                    self.start_current_track(internal_tx);
+                }
             }
             PlayerEvent::Tick {
                 playback_id,
@@ -3707,6 +4107,12 @@ impl AppEngine {
                     let _ = self.ui_tx.send(EngineEvent::PlaybackPosition(position));
                 } else {
                     self.emit_playback();
+                    if is_paused {
+                        self.next_prefetch_at = None;
+                    }
+                }
+                if !is_paused && self.next_prefetch_at.is_none() {
+                    self.schedule_next_prefetch(position, internal_tx);
                 }
                 self.sync_discord();
             }

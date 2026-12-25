@@ -18,7 +18,7 @@ pub struct FlacBuffer {
 
 impl FlacBuffer {
     pub(crate) fn complete_bytes(&self) -> Option<Arc<[u8]>> {
-        self.data.lock().unwrap().complete.clone()
+        self.data.lock().unwrap_or_else(|e| e.into_inner()).complete.clone()
     }
 }
 
@@ -41,7 +41,7 @@ impl FlacDownload {
     }
 
     pub fn push(&self, bytes: &[u8]) -> Option<Arc<FlacBuffer>> {
-        let mut data = self.0.data.lock().unwrap();
+        let mut data = self.0.data.lock().unwrap_or_else(|e| e.into_inner());
         let first = data.pending.len() < START_BYTES;
         data.pending.extend_from_slice(bytes);
         self.0.changed.notify_all();
@@ -53,7 +53,7 @@ impl FlacDownload {
     }
 
     pub fn finish(self) -> Arc<[u8]> {
-        let mut data = self.0.data.lock().unwrap();
+        let mut data = self.0.data.lock().unwrap_or_else(|e| e.into_inner());
         let bytes = Arc::from(std::mem::take(&mut data.pending));
         data.complete = Some(Arc::clone(&bytes));
         data.closed = true;
@@ -64,7 +64,7 @@ impl FlacDownload {
 
 impl Drop for FlacDownload {
     fn drop(&mut self) {
-        self.0.data.lock().unwrap().closed = true;
+        self.0.data.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
         self.0.changed.notify_all();
     }
 }
@@ -77,7 +77,7 @@ struct FlacReader {
 
 impl Read for FlacReader {
     fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
-        let data = self.input.data.lock().unwrap();
+        let data = self.input.data.lock().unwrap_or_else(|e| e.into_inner());
         let data = self
             .input
             .changed
@@ -87,7 +87,7 @@ impl Read for FlacReader {
                     && !output.is_empty()
                     && !self.state.canceled.load(Ordering::Acquire)
             })
-            .unwrap();
+            .unwrap_or_else(|e| e.into_inner());
         if self.state.canceled.load(Ordering::Acquire) {
             return Err(io::Error::other("FLAC decoder stopped"));
         }
@@ -164,7 +164,7 @@ impl FlacSource {
         position: Duration,
     ) -> io::Result<(Self, Arc<FlacProgress>)> {
         let (channels, rate, frames) = {
-            let data = input.data.lock().unwrap();
+            let data = input.data.lock().unwrap_or_else(|e| e.into_inner());
             stream_format(data.complete.as_deref().unwrap_or(&data.pending))
                 .ok_or_else(|| io::Error::other("invalid FLAC stream header"))?
         };
@@ -217,7 +217,7 @@ impl FlacSource {
                         state.ready.store(true, Ordering::Release);
                     }
                     let start = (position.as_secs_f64() * f64::from(rate.get())) as u64;
-                    if input.data.lock().unwrap().complete.is_none()
+                    if input.data.lock().unwrap_or_else(|e| e.into_inner()).complete.is_none()
                         || (frames != 0 && start + decoded + (PCM_FRAMES as u64) < frames)
                     {
                         return Err("неполный аудиопоток FLAC".into());
@@ -288,7 +288,7 @@ impl Drop for FlacSource {
     fn drop(&mut self) {
         self.progress.canceled.store(true, Ordering::Release);
         // Pair cancellation with the wait predicate so its notification can't be lost.
-        let _data = self.input.data.lock().unwrap();
+        let _data = self.input.data.lock().unwrap_or_else(|e| e.into_inner());
         self.input.changed.notify_all();
     }
 }

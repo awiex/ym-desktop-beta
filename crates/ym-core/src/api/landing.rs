@@ -21,16 +21,6 @@ pub struct LandingFeed {
     personal: Vec<LandingCard>,
     releases: Vec<LandingCard>,
     chart: Vec<ChartTrack>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    recap_campaign: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    recap_title: Option<String>,
-}
-
-impl LandingFeed {
-    pub fn recap_campaign(&self) -> Option<&str> {
-        self.recap_campaign.as_deref()
-    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -143,21 +133,13 @@ impl YandexMusicClient {
             }
         }
         if let Some(personal) = personal {
-            let mut ignored_recap = None;
             collect_cards(
                 array(&personal["items"])
                     .iter()
                     .chain(array(&personal["entities"])),
                 &mut parsed.feed.personal,
                 &mut parsed.personal_links,
-                &mut ignored_recap,
             );
-            if parsed.feed.recap_campaign.is_none()
-                && let Some((campaign, title)) = ignored_recap
-            {
-                parsed.feed.recap_campaign = Some(campaign);
-                parsed.feed.recap_title = Some(title);
-            }
         }
         let (new_albums, new_playlists, personal_cards, release_cards) = tokio::join!(
             self.landing_albums(albums.as_ref()),
@@ -311,13 +293,11 @@ fn parse_landing(value: &Value) -> ParsedLanding {
     let mut landing = ParsedLanding::default();
     for block in array(&value["blocks"]) {
         let entities = array(&block["entities"]);
-        let mut discovered_recap = None;
         match block["type"].as_str() {
             Some("personalplaylists" | "personal-playlists" | "mixes") => collect_cards(
                 entities.iter(),
                 &mut landing.feed.personal,
                 &mut landing.personal_links,
-                &mut discovered_recap,
             ),
             Some("chart") => landing.feed.chart.extend(chart_tracks(entities.iter())),
             Some(kind @ ("new-releases" | "new-playlists" | "promotions" | "playlists")) => {
@@ -326,7 +306,6 @@ fn parse_landing(value: &Value) -> ParsedLanding {
                     entities.iter(),
                     &mut landing.feed.releases,
                     &mut landing.release_links,
-                    &mut discovered_recap,
                 );
                 let cards = &landing.feed.releases[start..];
                 landing.has_new_albums |= kind == "new-releases"
@@ -340,12 +319,6 @@ fn parse_landing(value: &Value) -> ParsedLanding {
             }
             _ => {}
         }
-        if landing.feed.recap_campaign.is_none()
-            && let Some((campaign, title)) = discovered_recap
-        {
-            landing.feed.recap_campaign = Some(campaign);
-            landing.feed.recap_title = Some(title);
-        }
     }
     sort_chart(&mut landing.feed.chart);
     landing
@@ -355,7 +328,6 @@ fn collect_cards<'a>(
     entities: impl Iterator<Item = &'a Value>,
     cards: &mut Vec<LandingCard>,
     links: &mut Vec<LinkedCard>,
-    recap: &mut Option<(String, String)>,
 ) {
     for entity in entities {
         let data = entity
@@ -413,14 +385,7 @@ fn collect_cards<'a>(
                 cover_uri,
                 is_pinned,
             }),
-            None => {
-                if recap.is_none()
-                    && let Some(super::slides::ParsedMusicLink::SlidesSpecial(campaign)) =
-                        super::slides::parse_music_link(&url)
-                {
-                    *recap = Some((campaign, title));
-                }
-            }
+            None => {}
         }
     }
 }

@@ -70,7 +70,7 @@ impl FontStore {
             data_dir,
             state: Mutex::new(FontState::default()),
         };
-        let mut state = store.state.lock().unwrap();
+        let mut state = store.state.lock().unwrap_or_else(|e| e.into_inner());
         state.preference = match preference {
             Preference::File { ref file, .. }
                 if !owned_font(file) || !is_file(&store.fonts_dir().join(file)) =>

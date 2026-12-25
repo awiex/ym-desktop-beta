@@ -130,6 +130,7 @@ impl DiskAudioCache {
         .await
     }
 
+    #[cfg(test)]
     pub async fn contains(&self, key: AudioCacheKey) -> bool {
         if self.status().limit_mb == 0 {
             return false;

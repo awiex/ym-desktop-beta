@@ -107,7 +107,7 @@ impl WallpaperStore {
             preferences: Mutex::new(prefs),
         };
         if cleanup {
-            let prefs = store.preferences.lock().unwrap();
+            let prefs = store.preferences.lock().unwrap_or_else(|e| e.into_inner());
             store.prune(&prefs);
         }
         Self(Arc::new(store))
@@ -182,7 +182,7 @@ impl Store {
         let data_dir = self
             .directory
             .parent()
-            .expect("wallpapers is a subdirectory");
+            .ok_or_else(|| io::Error::other("Не удалось определить папку настроек обоев"))?;
         fs::create_dir_all(data_dir)?;
         atomic_write(&data_dir.join("wallpaper.json"), |file| {
             serde_json::to_writer(file, prefs).map_err(io::Error::other)

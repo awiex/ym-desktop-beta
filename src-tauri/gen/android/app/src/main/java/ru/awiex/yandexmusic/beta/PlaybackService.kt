@@ -150,9 +150,18 @@ class PlaybackService : Service() {
 
         // These are accessed on Android's main thread, including all plugin commands.
         var transport: Channel? = null
+        var onToggleLike: (() -> Unit)? = null
+        private var currentLiked = false
+        private var currentLikedTrackId: String? = null
         private var current = PlaybackSnapshot()
         private var running: PlaybackService? = null
         private var startPending = false
+
+        fun setTrackLiked(trackId: String?, liked: Boolean) {
+            currentLikedTrackId = trackId
+            currentLiked = liked
+            running?.refreshNotification()
+        }
 
         fun publish(context: Context, state: PlaybackSnapshot) {
             current = state
@@ -206,6 +215,7 @@ class PlaybackService : Service() {
     private lateinit var audioManager: AudioManager
     private lateinit var focusRequest: AudioFocusRequest
     private var hasFocus = false
+    private var pausedByFocusLoss = false
     private var foreground = false
     private var mediaPublished = false
     private var livePublished = false
@@ -236,7 +246,27 @@ class PlaybackService : Service() {
                 .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
             .setWillPauseWhenDucked(true)
             .setOnAudioFocusChangeListener({ change ->
-                if (change < 0 && state.ongoing) dispatch("pause")
+                when (change) {
+                    AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
+                    AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                        if (state.ongoing) {
+                            pausedByFocusLoss = true
+                            dispatch("pause")
+                        }
+                    }
+                    AudioManager.AUDIOFOCUS_LOSS -> {
+                        pausedByFocusLoss = false
+                        hasFocus = false
+                        if (state.ongoing) dispatch("pause")
+                    }
+                    AudioManager.AUDIOFOCUS_GAIN -> {
+                        hasFocus = true
+                        if (pausedByFocusLoss && state.resumable) {
+                            pausedByFocusLoss = false
+                            dispatch("play")
+                        }
+                    }
+                }
             }, handler).build()
         ContextCompat.registerReceiver(this, unplugReceiver,
             IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY), ContextCompat.RECEIVER_NOT_EXPORTED)
@@ -278,7 +308,13 @@ class PlaybackService : Service() {
                 liveDismissed = true
                 livePublished = false
             }
-            "play", "pause", "previous", "next" -> dispatch(action)
+            "toggleLike" -> {
+                onToggleLike?.invoke()
+            }
+            "play", "pause", "previous", "next" -> {
+                if (action == "pause") pausedByFocusLoss = false
+                dispatch(action)
+            }
             else -> applySnapshot(current)
         }
         return START_NOT_STICKY
@@ -305,6 +341,10 @@ class PlaybackService : Service() {
         handler.removeCallbacks(expireBuffering)
         applyPosition()
         if (metadataChanged) {
+            if (currentLikedTrackId != snapshot.trackId) {
+                currentLikedTrackId = snapshot.trackId
+                currentLiked = false
+            }
             loadArtwork(snapshot.coverUrl)
             applyMetadata()
         }
@@ -365,14 +405,15 @@ class PlaybackService : Service() {
     }
 
     private fun loadArtwork(url: String?) {
-        if (artworkUrl == url) return
+        val hiResUrl = url?.replace(Regex("/\\d+x\\d+$"), "/600x600")
+        if (artworkUrl == hiResUrl) return
         artworkJob?.cancel(true)
-        artworkUrl = url
-        artwork = url?.let(artworkCache::get)
-        if (url == null || artwork != null) return
+        artworkUrl = hiResUrl
+        artwork = hiResUrl?.let(artworkCache::get)
+        if (hiResUrl == null || artwork != null) return
         artworkJob = artworkWorker.submit {
             val image = runCatching {
-                val connection = URL(url).openConnection() as HttpsURLConnection
+                val connection = URL(hiResUrl).openConnection() as HttpsURLConnection
                 try {
                     connection.connectTimeout = 4000
                     connection.readTimeout = 4000
@@ -382,8 +423,8 @@ class PlaybackService : Service() {
                 }
             }.getOrNull() ?: return@submit
             handler.post {
-                if (running === this && url == artworkUrl) {
-                    artworkCache.put(url, image)
+                if (running === this && hiResUrl == artworkUrl) {
+                    artworkCache.put(hiResUrl, image)
                     artwork = image
                     applyMetadata()
                     refreshNotification()
@@ -392,11 +433,11 @@ class PlaybackService : Service() {
         }
     }
 
-    private fun actionIntent(action: String): PendingIntent = PendingIntent.getService(this, 0,
+    private fun actionIntent(action: String): PendingIntent = PendingIntent.getService(this, action.hashCode(),
         Intent(this, PlaybackService::class.java).setAction(action),
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
 
-    private fun Notification.Builder.addTransport() = apply {
+    private fun Notification.Builder.addTransport(includeLike: Boolean = false) = apply {
         val playing = state.ongoing
         addAction(Notification.Action.Builder(
             android.graphics.drawable.Icon.createWithResource(this@PlaybackService, android.R.drawable.ic_media_previous),
@@ -407,6 +448,17 @@ class PlaybackService : Service() {
         addAction(Notification.Action.Builder(
             android.graphics.drawable.Icon.createWithResource(this@PlaybackService, android.R.drawable.ic_media_next),
             "Следующий", actionIntent("next")).build())
+        if (includeLike && state.trackId != null) {
+            val liked = currentLiked && currentLikedTrackId == state.trackId
+            addAction(Notification.Action.Builder(
+                android.graphics.drawable.Icon.createWithResource(
+                    this@PlaybackService,
+                    if (liked) R.drawable.ic_heart_filled else R.drawable.ic_heart_outline
+                ),
+                if (liked) "Убрать лайк" else "Нравится",
+                actionIntent("toggleLike")
+            ).build())
+        }
     }
 
     private fun notification(channel: String) = Notification.Builder(this, channel)
@@ -425,7 +477,7 @@ class PlaybackService : Service() {
             .setCategory(Notification.CATEGORY_TRANSPORT)
             .setStyle(Notification.MediaStyle().setMediaSession(session.sessionToken)
                 .setShowActionsInCompactView(0, 1, 2))
-            .addTransport()
+            .addTransport(includeLike = true)
         if (Build.VERSION.SDK_INT >= 31) builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
         if (Build.VERSION.SDK_INT >= 36 && state.phase == "playing") builder.requestPromotion()
         return builder.build()

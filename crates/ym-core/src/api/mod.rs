@@ -1,7 +1,6 @@
 pub mod landing;
 pub mod models;
 pub mod pins;
-pub mod slides;
 
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};

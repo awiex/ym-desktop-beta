@@ -9,10 +9,10 @@
 
 ## Скачать установщики
 
-| Платформа | Предварительный релиз 0.1.0 |
+| Платформа | Предварительный релиз 0.2.0 |
 | --- | --- |
-| Windows x64 | [Установщик NSIS (.exe)](https://github.com/awiex/ym-desktop-beta/releases/download/v0.1.0/ym-desktop-beta-0.1.0-windows-x64-setup.exe) |
-| Android 8.0 и новее, ARM64 | [Установщик (.apk)](https://github.com/awiex/ym-desktop-beta/releases/download/v0.1.0/ym-desktop-beta-0.1.0-android-arm64.apk) |
+| Windows x64 | [Установщик NSIS (.exe)](https://github.com/awiex/ym-desktop-beta/releases/download/v0.2.0/ym-desktop-beta-0.2.0-windows-x64-setup.exe) |
+| Android 8.0 и новее, ARM64 | [Установщик (.apk)](https://github.com/awiex/ym-desktop-beta/releases/download/v0.2.0/ym-desktop-beta-0.2.0-android-arm64.apk) |
 
 Другие версии доступны в [Releases](https://github.com/awiex/ym-desktop-beta/releases). Установщики доступны для скачивания без входа в GitHub.
 
@@ -35,7 +35,7 @@ rustup target add x86_64-pc-windows-msvc
 cargo tauri build --bundles nsis -- --locked
 ~~~
 
-Установщик `Яндекс Музыка Beta_0.1.0_x64-setup.exe` появится в `target/release/bundle/nsis/`.
+Установщик `Яндекс Музыка Beta_0.2.0_x64-setup.exe` появится в `target/release/bundle/nsis/`.
 
 ## Android ARM64
 
@@ -66,4 +66,4 @@ $apk = 'src-tauri/gen/android/app/build/outputs/apk/universal/release/app-univer
 & $signer verify --verbose 'ym-desktop-beta-android-arm64.apk'
 ~~~
 
-APK в релизе `0.1.0` подписан тестовым ключом Android SDK. Для обновления поверх установленной версии Android требуется тот же ключ подписи.
+APK в релизе `0.2.0` подписан тестовым ключом Android SDK. Для обновления поверх установленной версии Android требуется тот же ключ подписи.

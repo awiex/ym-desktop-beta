@@ -5,6 +5,10 @@
 const WAVE_AUDIO_SOURCES = new WeakMap();
 const PALETTE_TRANSITION_SEC = 1.2;
 
+function isWaveRenderSuspended() {
+  return Boolean(document.hidden || document.body?.classList.contains("window-hidden"));
+}
+
 const WAVE_PLASMA_BLOBS = [
   {
     ax: 0.42, bx: 0.14, wx1: 0.43, wx2: 0.71, px: 0.2,
@@ -120,13 +124,72 @@ function mixRgbTuple(a, b, weight) {
   ];
 }
 
+function rgbToHslTuple(r, g, b) {
+  const rn = r / 255;
+  const gn = g / 255;
+  const bn = b / 255;
+  const max = Math.max(rn, gn, bn);
+  const min = Math.min(rn, gn, bn);
+  const l = (max + min) / 2;
+  if (max === min) return [0, 0, l];
+  const d = max - min;
+  const s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+  let h;
+  if (max === rn) h = (gn - bn) / d + (gn < bn ? 6 : 0);
+  else if (max === gn) h = (bn - rn) / d + 2;
+  else h = (rn - gn) / d + 4;
+  return [h * 60, s, l];
+}
+
+function hslToRgbTuple(h, s, l) {
+  const hue = ((h % 360) + 360) % 360;
+  const c = (1 - Math.abs(2 * l - 1)) * s;
+  const x = c * (1 - Math.abs(((hue / 60) % 2) - 1));
+  const m = l - c / 2;
+  let r = 0;
+  let g = 0;
+  let b = 0;
+  if (hue < 60) [r, g, b] = [c, x, 0];
+  else if (hue < 120) [r, g, b] = [x, c, 0];
+  else if (hue < 180) [r, g, b] = [0, c, x];
+  else if (hue < 240) [r, g, b] = [0, x, c];
+  else if (hue < 300) [r, g, b] = [x, 0, c];
+  else [r, g, b] = [c, 0, x];
+  return [
+    Math.round((r + m) * 255),
+    Math.round((g + m) * 255),
+    Math.round((b + m) * 255),
+  ];
+}
+
+function ensureVibrantWaveColor(rgb, index = 0) {
+  const [h, s, l] = rgbToHslTuple(rgb[0], rgb[1], rgb[2]);
+  const targetHue = s < 0.05 ? [214, 238, 224, 206][index % 4] : h;
+  const minSat = [0.56, 0.58, 0.62, 0.54][index % 4];
+  const liftedS = s < 0.05
+    ? 0.26
+    : Math.min(0.92, Math.max(minSat, s * 1.18 + 0.12));
+  const minLight = [0.46, 0.48, 0.36, 0.58][index % 4];
+  const maxLight = [0.72, 0.74, 0.62, 0.80][index % 4];
+  let liftedL = Math.max(minLight, Math.min(maxLight, l < 0.38 ? minLight + l * 0.25 : l));
+  let out = hslToRgbTuple(targetHue, liftedS, liftedL);
+  // Perceptual luminance lift ensures dark blue/violet/brown covers remain luminous.
+  const luma = (0.2126 * out[0] + 0.7152 * out[1] + 0.0722 * out[2]) / 255;
+  const minLuma = [0.24, 0.26, 0.16, 0.34][index % 4];
+  if (luma < minLuma && liftedL < 0.78) {
+    liftedL = Math.min(0.78, liftedL + (minLuma - luma) * 0.75);
+    out = hslToRgbTuple(targetHue, liftedS, liftedL);
+  }
+  return out;
+}
+
 function normalizeWavePalette(colors) {
   const parsed = (Array.isArray(colors) && colors.length ? colors : ["#FFD600", "#FF2E93", "#7B2CBF"])
     .map(parseColorTuple);
-  const c0 = parsed[0];
-  const c1 = parsed[1] || mixRgbTuple(c0, [255, 46, 147], 0.55);
-  const c2 = parsed[2] || mixRgbTuple(c1, [82, 42, 180], 0.65);
-  const c3 = parsed[3] || mixRgbTuple(mixRgbTuple(c0, c1, 0.45), [255, 232, 200], 0.24);
+  const c0 = ensureVibrantWaveColor(parsed[0], 0);
+  const c1 = ensureVibrantWaveColor(parsed[1] || mixRgbTuple(c0, [255, 46, 147], 0.55), 1);
+  const c2 = ensureVibrantWaveColor(parsed[2] || mixRgbTuple(c1, [82, 42, 180], 0.65), 2);
+  const c3 = ensureVibrantWaveColor(parsed[3] || mixRgbTuple(mixRgbTuple(c0, c1, 0.45), [255, 232, 200], 0.24), 3);
   return [c0, c1, c2, c3];
 }
 
@@ -173,6 +236,9 @@ class WaveVisualizer {
     this.ctx = null;
     this.gpu = null;
     this.hardwareRenderer = null;
+    this.style = "webgl";
+    this.webglLost = false;
+    this.webglSupported = null;
     this.desktop = false;
     this.palette = null;
     this.fromPalette = null;
@@ -220,57 +286,98 @@ class WaveVisualizer {
     this.initRenderer();
     canvas.addEventListener("webglcontextlost", (event) => {
       event.preventDefault();
+      this.webglLost = true;
       this.hardwareRenderer = null;
+      this.gpu = null;
       this.selectRenderer();
     });
-    canvas.addEventListener("webglcontextrestored", () => this.initRenderer());
+    canvas.addEventListener("webglcontextrestored", () => {
+      this.webglLost = false;
+      this.initRenderer();
+    });
+  }
+
+  initWebglRenderer() {
+    if (this.hardwareRenderer) return this.hardwareRenderer;
+    if (this.webglLost || this.webglSupported === false || typeof WaveFieldRenderer !== "function") return null;
+    const attrs = {
+      alpha: true,
+      antialias: false,
+      depth: false,
+      stencil: false,
+      premultipliedAlpha: true,
+      powerPreference: "default",
+    };
+    try {
+      const gl = this.hardwareCanvas.getContext("webgl", attrs)
+        || this.hardwareCanvas.getContext("experimental-webgl", attrs);
+      if (!gl || gl.isContextLost()) {
+        this.webglSupported = false;
+        return null;
+      }
+      this.hardwareRenderer = new WaveFieldRenderer(this.hardwareCanvas, gl);
+      this.webglSupported = true;
+      return this.hardwareRenderer;
+    } catch (error) {
+      console.warn("WaveFieldRenderer unavailable, falling back to 2D canvas:", error);
+      this.hardwareRenderer = null;
+      this.webglSupported = false;
+      return null;
+    }
+  }
+
+  ensureFallbackCanvas() {
+    if (!this.fallbackCanvas) {
+      const fallback = document.createElement("canvas");
+      fallback.className = this.hardwareCanvas.className;
+      fallback.setAttribute("aria-hidden", "true");
+      this.hardwareCanvas.after(fallback);
+      this.fallbackCanvas = fallback;
+      this.ctx = fallback.getContext("2d", { alpha: true });
+    } else if (!this.ctx) {
+      this.ctx = this.fallbackCanvas.getContext("2d", { alpha: true });
+    }
+    return this.ctx;
+  }
+
+  hasRenderer() {
+    return Boolean(this.gpu || this.ctx);
   }
 
   initRenderer() {
-    const canvas = this.hardwareCanvas;
-    const gl = canvas.getContext("webgl", {
-      alpha: true,
-      premultipliedAlpha: false,
-      antialias: false,
-      depth: false,
-      powerPreference: "low-power",
-      failIfMajorPerformanceCaveat: true,
-    });
-    if (gl) {
-      try {
-        this.hardwareRenderer = new WaveFieldRenderer(canvas, gl);
-      } catch (error) {
-        console.warn("Wave WebGL renderer", error);
-      }
+    if (this.style === "webgl" && !this.webglLost) {
+      this.initWebglRenderer();
     }
     this.selectRenderer();
   }
 
   selectRenderer() {
-    this.gpu = this.desktop ? null : this.hardwareRenderer;
-    this.hardwareCanvas.classList.toggle("hidden", !this.gpu);
-    if (this.gpu) {
+    if (this.style === "webgl" && !this.webglLost && this.initWebglRenderer()) {
+      this.gpu = this.hardwareRenderer;
+      this.hardwareCanvas.classList.remove("hidden");
       this.fallbackCanvas?.classList.add("hidden");
       this.canvas = this.hardwareCanvas;
-      this.ctx = this.gpu.gl;
-      this.resize();
-      return;
+    } else {
+      this.gpu = null;
+      this.ensureFallbackCanvas();
+      this.hardwareCanvas.classList.add("hidden");
+      this.fallbackCanvas?.classList.remove("hidden");
+      this.canvas = this.fallbackCanvas || this.hardwareCanvas;
     }
-    if (!this.fallbackCanvas) {
-      this.fallbackCanvas = document.createElement("canvas");
-      this.fallbackCanvas.className = "wave-cloud";
-      this.fallbackCanvas.setAttribute("aria-hidden", "true");
-      this.hardwareCanvas.after(this.fallbackCanvas);
-    }
-    this.fallbackCanvas.classList.remove("hidden");
-    this.canvas = this.fallbackCanvas;
-    this.ctx = this.canvas.getContext("2d");
     this.resize();
   }
 
+  isMobileMode() {
+    return !this.desktop || (typeof window !== "undefined" && window.innerWidth <= 768);
+  }
+
   ensureGlowBuffer(width, height) {
-    const gw = Math.max(1, Math.min(640, Math.round(width * 0.52)));
-    const gh = Math.max(1, Math.min(480, Math.round(height * 0.52)));
+    const mobile = this.isMobileMode();
+    const ratio = mobile ? 0.5 : 0.52;
+    const maxW = mobile ? 192 : 640;
+    const maxH = mobile ? 192 : 480;
+    const gw = Math.max(1, Math.min(maxW, Math.round(width * ratio)));
+    const gh = Math.max(1, Math.min(maxH, Math.round(height * ratio)));
     if (!this.glowCanvas) {
       this.glowCanvas = document.createElement("canvas");
       this.glowCtx = this.glowCanvas.getContext("2d");
@@ -417,8 +524,11 @@ class WaveVisualizer {
   }
 
   updateMetrics(rect) {
-    const box = rect && rect.width > 0 && rect.height > 0 ? rect : this.canvas.getBoundingClientRect();
-    this.size = { width: box.width, height: box.height };
+    let box = rect && rect.width > 0 && rect.height > 0 ? rect : this.canvas.getBoundingClientRect();
+    if ((!box || !box.width || !box.height) && this.container) {
+      box = this.container.getBoundingClientRect();
+    }
+    this.size = { width: box?.width || 0, height: box?.height || 0 };
     this.centerOffsetNorm = 0;
   }
 
@@ -447,7 +557,7 @@ class WaveVisualizer {
       this.paletteBlend = 0;
     }
 
-    if (this.visible && !this.reduced && this.ctx && this.frame === null) {
+    if (this.visible && !this.reduced && !isWaveRenderSuspended() && this.hasRenderer() && this.frame === null) {
       this.lastFrame = 0;
       this.frame = requestAnimationFrame(this.drawFrame);
     }
@@ -456,44 +566,51 @@ class WaveVisualizer {
   setWallpaper(visible) {
     if (this.wallpaper === visible) return;
     this.wallpaper = visible;
-    if (this.visible) this.paint();
+    if (this.visible && !isWaveRenderSuspended()) this.paint();
   }
 
   setSpectrum({ bass, mid, treble }) {
-    if (this.visible && this.playing && this.reactive && !this.reduced) {
+    if (this.visible && !isWaveRenderSuspended() && this.playing && this.reactive && !this.reduced) {
       this.spectrum = [bass, mid, treble].map((value) => (Number.isFinite(value) ? Math.max(value, 0) : 0));
       this.lastSpectrumAt = performance.now();
     }
   }
 
-  setState({ visible, playing, reactive, reduced, desktop }) {
-    const rendererChanged = desktop !== this.desktop;
+  setState({ visible, playing, reactive, reduced, desktop, style }) {
+    const activeVisible = Boolean(visible) && !isWaveRenderSuspended();
+    const profileChanged = desktop !== this.desktop;
+    const nextStyle = ["webgl", "2d", "minimal"].includes(style) ? style : this.style;
+    const styleChanged = nextStyle !== this.style;
     const startedPlaying = !this.playing && playing;
-    const refreshStill = reduced && (rendererChanged || !this.reduced || !this.visible || this.playing !== playing);
+    const refreshStill = reduced && (profileChanged || styleChanged || !this.reduced || !this.visible || this.playing !== playing);
     this.desktop = desktop;
-    this.visible = visible;
+    this.visible = activeVisible;
     this.playing = playing;
     this.reactive = reactive;
     this.reduced = reduced;
-    if (rendererChanged) this.selectRenderer();
-    if (visible) this.updateMetrics();
-    if (!visible || !playing || !reactive || reduced) {
+    if (styleChanged) {
+      this.style = nextStyle;
+      this.selectRenderer();
+    }
+    if (profileChanged) this.resize();
+    if (activeVisible) this.updateMetrics();
+    if (!activeVisible || !playing || !reactive || reduced) {
       this.spectrum = [0, 0, 0];
     }
-    if (playing) {
+    if (playing && activeVisible) {
       this.resumeAudioContext();
     }
-    if (startedPlaying && visible && !reduced) {
+    if (startedPlaying && activeVisible && !reduced) {
       this.playBloomVel = Math.max(this.playBloomVel, 3.15);
     }
 
-    if (!visible || reduced || !this.ctx) {
+    if (!activeVisible || reduced || !this.hasRenderer()) {
       if (this.frame !== null) {
         cancelAnimationFrame(this.frame);
         this.frame = null;
       }
       this.lastFrame = 0;
-      if (visible && refreshStill) {
+      if (activeVisible && refreshStill) {
         if (this.targetPalette) {
           this.palette = this.targetPalette.map((rgb) => [...rgb]);
           this.fromPalette = null;
@@ -515,17 +632,22 @@ class WaveVisualizer {
       this.lastFrame = 0;
       this.paint();
       this.frame = requestAnimationFrame(this.drawFrame);
+    } else if (styleChanged) {
+      this.paint();
     }
   }
 
   drawFrame(now) {
-    if (!this.visible || this.reduced) {
+    if (!this.visible || this.reduced || isWaveRenderSuspended()) {
       this.frame = null;
       return;
     }
     this.frame = requestAnimationFrame(this.drawFrame);
 
-    const minInterval = this.playing || this.open > 0.04 || this.paletteBlend < 1 ? 14 : 32;
+    const activeMotion = this.playing || this.open > 0.04 || this.paletteBlend < 1;
+    const minInterval = this.style === "minimal"
+      ? (activeMotion ? 26 : 48)
+      : (activeMotion ? 14 : 32);
     const elapsed = this.lastFrame ? now - this.lastFrame : 16;
     if (this.lastFrame && elapsed < minInterval) return;
     this.lastFrame = now;
@@ -581,10 +703,10 @@ class WaveVisualizer {
     // Sharp fast attack (~12ms) and clean musical decay (~125ms) so beats pop strictly in rhythm.
     this.pulse = approach(this.pulse, Math.min(1.15, beatTarget), beatTarget > this.pulse ? 0.012 : 0.125);
 
-    // Damped spring gives kick hits an elastic, buoyant swell strictly on the beat.
-    const pulseAccel = (this.pulse - this.pulseSpring) * 185 - this.pulseVel * 14.2;
+    // Damped spring gives kick hits an elastic, buoyant bounce without inflating the scene.
+    const pulseAccel = (this.pulse - this.pulseSpring) * 235 - this.pulseVel * 13.8;
     this.pulseVel += pulseAccel * dt;
-    this.pulseSpring = Math.max(-0.14, Math.min(1.45, this.pulseSpring + this.pulseVel * dt));
+    this.pulseSpring = Math.max(-0.22, Math.min(1.45, this.pulseSpring + this.pulseVel * dt));
 
     // Play-unfold bloom spring flares gracefully when starting playback from pause/idle.
     const bloomAccel = -this.playBloom * 34 - this.playBloomVel * 8.2;
@@ -624,17 +746,112 @@ class WaveVisualizer {
   }
 
   paint() {
-    if (!this.ctx || !this.palette || !this.visible || !this.size.width || !this.size.height) return;
-    if (this.gpu) this.gpu.paint(this.size, this);
-    else this.paintFallback();
+    if (!this.palette || !this.visible || isWaveRenderSuspended() || !this.size.width || !this.size.height) return;
+    if (this.style === "minimal") {
+      if (!this.ctx) this.ensureFallbackCanvas();
+      if (this.ctx) this.paintMinimal();
+      return;
+    }
+    if (this.style === "webgl" && this.gpu && !this.webglLost) {
+      if (this.gpu.gl.isContextLost()) {
+        this.webglLost = true;
+        this.hardwareRenderer = null;
+        this.gpu = null;
+        this.selectRenderer();
+        if (this.ctx) this.paintFallback();
+        return;
+      }
+      const isMobilePortrait = !this.desktop && this.size.width < this.size.height;
+      const beat = Math.max(0, this.pulse * 0.45 + this.pulseSpring * 0.65);
+      try {
+        this.gpu.paint(this.size, {
+          palette: this.palette,
+          time: this.time,
+          spin: this.spin,
+          open: this.open,
+          beat,
+          bounce: this.pulseSpring,
+          mid: this.mid,
+          treble: this.treble,
+          reduced: this.reduced,
+          wallpaper: this.wallpaper,
+          mobile: this.isMobileMode(),
+          centerOffsetNorm: this.centerOffsetNorm,
+          centerOffsetY: isMobilePortrait ? 0.24 : 0,
+        });
+        return;
+      } catch (error) {
+        console.warn("WebGL wave paint failed, switching to 2D fallback:", error);
+        this.webglLost = true;
+        this.hardwareRenderer = null;
+        this.gpu = null;
+        this.selectRenderer();
+      }
+    }
+    if (this.ctx) this.paintFallback();
+  }
+
+  paintMinimal() {
+    const { canvas, ctx, palette, size, reduced } = this;
+    const mobile = this.isMobileMode();
+    const scale = mobile ? 0.45 : Math.min(1, Math.sqrt(420000 / Math.max(1, size.width * size.height)));
+    const width = Math.max(1, Math.round(size.width * scale));
+    const height = Math.max(1, Math.round(size.height * scale));
+    if (canvas.width !== width || canvas.height !== height) {
+      canvas.width = width;
+      canvas.height = height;
+    }
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    if (ctx.filter && ctx.filter !== "none") ctx.filter = "none";
+    ctx.globalCompositeOperation = "source-over";
+    ctx.clearRect(0, 0, width, height);
+
+    const t = reduced ? 0 : this.time;
+    const open = clamp01(this.open);
+    const openEase = open * open * (3 - 2 * open);
+    const beatEnergy = Math.max(0, this.pulse * 0.4 + this.pulseSpring * 0.5);
+    const wallpaperFactor = this.wallpaper ? 0.72 : 1;
+    const isMobilePortrait = !this.desktop && width < height;
+    const centerY = height * (isMobilePortrait ? 0.38 : 0.5);
+    const baseRadius = Math.min(width, height) * (isMobilePortrait ? 0.46 : 0.38);
+    const breath = reduced ? 1 : 1 + 0.032 * Math.sin(t * 0.65);
+    const outerRadius = baseRadius * (0.76 + 0.24 * openEase) * breath;
+    const innerRadius = outerRadius * (0.58 + 0.04 * beatEnergy);
+
+    const outerColor = mixRgbTuple(palette[2], palette[1], 0.35);
+    const outerAlpha = (0.24 + 0.16 * openEase + 0.08 * beatEnergy) * wallpaperFactor;
+    const outerGrad = ctx.createRadialGradient(width * 0.5, centerY, 0, width * 0.5, centerY, outerRadius);
+    outerGrad.addColorStop(0, rgbaColor(outerColor, outerAlpha));
+    outerGrad.addColorStop(0.55, rgbaColor(palette[2], outerAlpha * 0.45));
+    outerGrad.addColorStop(1, rgbaColor(palette[2], 0));
+    ctx.fillStyle = outerGrad;
+    ctx.fillRect(0, 0, width, height);
+
+    ctx.globalCompositeOperation = "screen";
+    const coreColor = mixRgbTuple(palette[0], palette[3], 0.35 + 0.15 * beatEnergy);
+    const coreAlpha = (0.28 + 0.20 * openEase + 0.16 * beatEnergy) * wallpaperFactor;
+    const coreGrad = ctx.createRadialGradient(width * 0.5, centerY, 0, width * 0.5, centerY, innerRadius);
+    coreGrad.addColorStop(0, rgbaColor(coreColor, coreAlpha));
+    coreGrad.addColorStop(0.52, rgbaColor(palette[0], coreAlpha * 0.42));
+    coreGrad.addColorStop(1, rgbaColor(palette[0], 0));
+    ctx.fillStyle = coreGrad;
+    ctx.fillRect(0, 0, width, height);
   }
 
   paintFallback() {
-    const { ctx, canvas, size } = this;
-    const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
-    const scale = Math.min(dpr, Math.sqrt(1100000 / Math.max(1, size.width * size.height)));
-    const width = Math.max(1, Math.round(size.width * scale));
-    const height = Math.max(1, Math.round(size.height * scale));
+    const { canvas, size } = this;
+    const mobile = this.isMobileMode();
+    let width;
+    let height;
+    if (mobile) {
+      width = Math.max(1, Math.round(size.width * 0.5));
+      height = Math.max(1, Math.round(size.height * 0.5));
+    } else {
+      const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+      const scale = Math.min(dpr, Math.sqrt(1100000 / Math.max(1, size.width * size.height)));
+      width = Math.max(1, Math.round(size.width * scale));
+      height = Math.max(1, Math.round(size.height * scale));
+    }
     if (canvas.width !== width || canvas.height !== height) {
       canvas.width = width;
       canvas.height = height;
@@ -644,6 +861,7 @@ class WaveVisualizer {
 
   paintPlasmaJellyfish(width, height) {
     const { ctx, palette, reduced } = this;
+    const mobile = this.isMobileMode();
     const t = reduced ? 0 : this.time;
     const spin = reduced ? 0 : this.spin;
     const open = clamp01(this.open);
@@ -653,11 +871,15 @@ class WaveVisualizer {
     const mid = this.mid;
     const treble = this.treble;
     const wallpaperFactor = this.wallpaper ? 0.78 : 1;
+    const isMobilePortrait = !this.desktop && width < height;
+    const unitScale = isMobilePortrait ? 0.58 : (!this.desktop ? 0.44 : 0.36);
+    const centerYNorm = isMobilePortrait ? 0.38 : 0.5;
 
     const breath = reduced ? 1 : 1 + 0.042 * Math.sin(t * 0.95) + 0.020 * Math.cos(t * 1.55);
-    const scale = (0.39 + 0.45 * openEase + 0.34 * beatEnergy + 0.22 * bloom) * breath;
-    const orbitSpread = 0.14 + 0.86 * openEase + 0.22 * beatEnergy + 0.14 * bloom;
-    const glowEnergy = 0.42 + 0.50 * openEase + 0.48 * beatEnergy;
+    const bounce = this.pulseSpring;
+    const scale = (0.42 + 0.44 * openEase + 0.035 * beatEnergy + 0.14 * bloom) * breath;
+    const orbitSpread = 0.16 + 0.84 * openEase + 0.035 * beatEnergy + 0.10 * bloom;
+    const glowEnergy = 0.42 + 0.50 * openEase + 0.42 * beatEnergy;
 
     const layerColor = (idxA, idxB, mixAmount) => mixRgbTuple(palette[idxA], palette[idxB], mixAmount);
 
@@ -665,11 +887,11 @@ class WaveVisualizer {
     const glow = this.ensureGlowBuffer(width, height);
     const gCtx = glow.ctx;
     if (gCtx) {
-      const gUnit = Math.min(glow.width, glow.height) * 0.36;
+      const gUnit = Math.min(glow.width, glow.height) * unitScale;
       gCtx.setTransform(1, 0, 0, 1, 0, 0);
       gCtx.globalCompositeOperation = "source-over";
       gCtx.clearRect(0, 0, glow.width, glow.height);
-      gCtx.setTransform(gUnit, 0, 0, gUnit, glow.width * 0.5, glow.height * 0.5);
+      gCtx.setTransform(gUnit, 0, 0, gUnit, glow.width * 0.5, glow.height * centerYNorm);
 
       gCtx.globalCompositeOperation = "screen";
       const auraSpecs = [
@@ -680,8 +902,8 @@ class WaveVisualizer {
         const spec = auraSpecs[i];
         const driftX = spec.x * orbitSpread + 0.08 * Math.sin(t * 0.34 + i * 2.1);
         const driftY = spec.y * orbitSpread + 0.07 * Math.cos(t * 0.41 + i * 1.4);
-        const r = spec.r * scale * (1 + 0.22 * beatEnergy);
-        const a = (spec.alpha + 0.12 * openEase + 0.26 * beatEnergy) * wallpaperFactor;
+        const r = spec.r * scale * (1 + 0.03 * beatEnergy);
+        const a = (spec.alpha + 0.12 * openEase + 0.24 * beatEnergy) * wallpaperFactor;
         const grad = gCtx.createRadialGradient(driftX, driftY, 0, driftX, driftY, r);
         grad.addColorStop(0, rgbaColor(spec.c, a));
         grad.addColorStop(0.45, rgbaColor(spec.c, a * 0.45));
@@ -690,7 +912,8 @@ class WaveVisualizer {
         gCtx.fillRect(driftX - r, driftY - r, r * 2, r * 2);
       }
 
-      for (let i = 0; i < WAVE_PLASMA_BLOBS.length; i += 1) {
+      const blobCount = mobile ? Math.min(4, WAVE_PLASMA_BLOBS.length) : WAVE_PLASMA_BLOBS.length;
+      for (let i = 0; i < blobCount; i += 1) {
         const b = WAVE_PLASMA_BLOBS[i];
         const ox = (b.ax * Math.sin(t * b.wx1 + b.px) + b.bx * Math.cos(t * b.wx2 - b.px * 0.5)) * scale * orbitSpread;
         const oy = (b.ay * Math.sin(t * b.wy1 + b.py) + b.by * Math.cos(t * b.wy2 + b.py * 0.6)) * scale * orbitSpread;
@@ -699,10 +922,11 @@ class WaveVisualizer {
         const stretchWave = 0.22 * Math.sin(t * (0.62 + i * 0.09) + i * 1.4);
         const squashWave = 0.16 * Math.cos(t * (0.51 + i * 0.07) + i * 2.1);
         const stretchFactor = 1 + (b.stretch - 1) * (0.28 + 0.72 * openEase);
-        const sx = stretchFactor * (1 + stretchWave + 0.26 * mid + 0.18 * beatEnergy);
-        const sy = (1 / Math.sqrt(stretchFactor)) * (1 + squashWave - 0.09 * mid);
+        const elasticSign = i % 2 === 0 ? 1 : -1;
+        const sx = stretchFactor * (1 + stretchWave + 0.22 * mid + 0.13 * bounce * elasticSign);
+        const sy = (1 / Math.sqrt(stretchFactor)) * (1 + squashWave - 0.09 * mid - 0.10 * bounce * elasticSign);
 
-        const radius = b.radius * scale * (1 + 0.14 * Math.sin(t * b.sizeWave + i * 1.9) + 0.22 * beatEnergy);
+        const radius = b.radius * scale * (1 + 0.14 * Math.sin(t * b.sizeWave + i * 1.9) + 0.03 * beatEnergy) * (mobile ? 1.15 : 1);
         const color = layerColor(b.colorA, b.colorB, b.mix + 0.16 * Math.sin(t * 0.48 + i));
         const power = (b.alpha * (0.44 + 0.46 * glowEnergy) + 0.26 * beatEnergy) * wallpaperFactor;
 
@@ -712,11 +936,19 @@ class WaveVisualizer {
         gCtx.scale(sx, sy);
 
         const grad = gCtx.createRadialGradient(0, 0, 0, 0, 0, radius);
-        grad.addColorStop(0, rgbaColor(color, Math.min(0.95, power)));
-        grad.addColorStop(0.28, rgbaColor(color, Math.min(0.85, power * 0.78)));
-        grad.addColorStop(0.56, rgbaColor(color, Math.min(0.55, power * 0.38)));
-        grad.addColorStop(0.82, rgbaColor(color, Math.min(0.20, power * 0.10)));
-        grad.addColorStop(1, rgbaColor(color, 0));
+        if (mobile) {
+          const peakAlpha = Math.min(0.45, power * 0.62);
+          grad.addColorStop(0, rgbaColor(color, peakAlpha));
+          grad.addColorStop(0.38, rgbaColor(color, peakAlpha * 0.56));
+          grad.addColorStop(0.72, rgbaColor(color, peakAlpha * 0.18));
+          grad.addColorStop(1, rgbaColor(color, 0));
+        } else {
+          grad.addColorStop(0, rgbaColor(color, Math.min(0.95, power)));
+          grad.addColorStop(0.28, rgbaColor(color, Math.min(0.85, power * 0.78)));
+          grad.addColorStop(0.56, rgbaColor(color, Math.min(0.55, power * 0.38)));
+          grad.addColorStop(0.82, rgbaColor(color, Math.min(0.20, power * 0.10)));
+          grad.addColorStop(1, rgbaColor(color, 0));
+        }
 
         gCtx.fillStyle = grad;
         gCtx.fillRect(-radius, -radius, radius * 2, radius * 2);
@@ -727,7 +959,8 @@ class WaveVisualizer {
       gCtx.globalCompositeOperation = "lighter";
       if (!reduced && (openEase > 0.06 || beatEnergy > 0.04)) {
         const ribbonStrength = (0.14 + 0.22 * openEase + 0.28 * beatEnergy + 0.10 * mid) * wallpaperFactor;
-        for (let rIdx = 0; rIdx < 3; rIdx += 1) {
+        const ribbonCount = mobile ? 2 : 3;
+        for (let rIdx = 0; rIdx < ribbonCount; rIdx += 1) {
           const angle = spin * (rIdx % 2 === 0 ? 0.52 : -0.44) + rIdx * 2.09;
           const sway = Math.sin(t * (0.85 + rIdx * 0.17) + rIdx * 1.7) * 0.26;
           const rScale = scale * (0.86 + 0.14 * rIdx * 0.35 + 0.16 * beatEnergy);
@@ -757,7 +990,7 @@ class WaveVisualizer {
 
       const coreX = 0.05 * orbitSpread * Math.sin(t * 0.72);
       const coreY = 0.04 * orbitSpread * Math.cos(t * 0.64);
-      const coreRadius = scale * (0.48 + 0.24 * beatEnergy + 0.12 * bloom);
+      const coreRadius = scale * (0.48 + 0.05 * beatEnergy + 0.08 * bloom);
       const coreTone = mixRgbTuple(
         mixRgbTuple(palette[2], palette[3], 0.48),
         [255, 246, 238],
@@ -770,38 +1003,50 @@ class WaveVisualizer {
       gCtx.rotate(spin * 0.45);
       gCtx.scale(1.18 + 0.16 * Math.sin(t * 1.1), 0.86 + 0.14 * Math.cos(t * 0.9));
       const coreGrad = gCtx.createRadialGradient(0, 0, 0, 0, 0, coreRadius);
-      coreGrad.addColorStop(0, rgbaColor(coreTone, Math.min(0.90, coreAlpha)));
-      coreGrad.addColorStop(0.45, rgbaColor(palette[2], Math.min(0.68, coreAlpha * 0.56)));
-      coreGrad.addColorStop(1, rgbaColor(palette[0], 0));
+      if (mobile) {
+        const corePeak = Math.min(0.45, coreAlpha * 0.72);
+        coreGrad.addColorStop(0, rgbaColor(coreTone, corePeak));
+        coreGrad.addColorStop(0.42, rgbaColor(palette[2], corePeak * 0.50));
+        coreGrad.addColorStop(0.75, rgbaColor(palette[0], corePeak * 0.15));
+        coreGrad.addColorStop(1, rgbaColor(palette[0], 0));
+      } else {
+        coreGrad.addColorStop(0, rgbaColor(coreTone, Math.min(0.90, coreAlpha)));
+        coreGrad.addColorStop(0.45, rgbaColor(palette[2], Math.min(0.68, coreAlpha * 0.56)));
+        coreGrad.addColorStop(1, rgbaColor(palette[0], 0));
+      }
       gCtx.fillStyle = coreGrad;
       gCtx.fillRect(-coreRadius, -coreRadius, coreRadius * 2, coreRadius * 2);
       gCtx.restore();
     }
 
-    // Composite blurred plasma buffer onto main canvas.
+    // Composite blurred plasma buffer onto main canvas (smooth radial gradients + bilinear upscale on mobile).
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.globalCompositeOperation = "source-over";
-    ctx.filter = "none";
+    if (ctx.filter && ctx.filter !== "none") ctx.filter = "none";
     ctx.clearRect(0, 0, width, height);
     if (glow.canvas) {
       ctx.save();
-      ctx.filter = "blur(22px) saturate(1.16)";
+      if (!mobile) {
+        ctx.filter = "blur(22px) saturate(1.16)";
+      }
+      ctx.imageSmoothingEnabled = true;
       ctx.drawImage(glow.canvas, 0, 0, width, height);
       ctx.restore();
     }
 
     // --- Pass 2: Volumetric translucent liquid membranes with gradient rim light ---
-    const unit = Math.min(width, height) * 0.36;
-    ctx.setTransform(unit, 0, 0, unit, width * 0.5, height * 0.5);
+    const unit = Math.min(width, height) * unitScale;
+    ctx.setTransform(unit, 0, 0, unit, width * 0.5, height * centerYNorm);
 
-    const wobbleDepth = (0.28 + 0.72 * openEase) * (1 + 0.38 * mid + 0.42 * beatEnergy);
-    const membraneCount = WAVE_LIQUID_MEMBRANES.length;
+    const wobbleDepth = (0.28 + 0.72 * openEase) * (1 + 0.36 * mid + 0.46 * beatEnergy);
+    const membraneCount = mobile ? Math.min(2, WAVE_LIQUID_MEMBRANES.length) : WAVE_LIQUID_MEMBRANES.length;
+    const contourSteps = mobile ? 42 : 96;
 
     for (let m = 0; m < membraneCount; m += 1) {
       const mem = WAVE_LIQUID_MEMBRANES[m];
       const dx = mem.driftAx * orbitSpread * Math.sin(t * mem.driftWx + mem.driftPhase);
       const dy = mem.driftAy * orbitSpread * Math.cos(t * mem.driftWy + mem.driftPhase * 0.7);
-      const memRadius = mem.radius * scale * (1 + 0.08 * beatEnergy);
+      const memRadius = mem.radius * scale * (1 + 0.025 * beatEnergy);
       const rot = spin * mem.rotRate + 0.25 * Math.sin(t * 0.42 + m * 1.5);
 
       const baseTone = palette[mem.colorIdx % 4];
@@ -813,11 +1058,10 @@ class WaveVisualizer {
       ctx.translate(dx, dy);
       ctx.rotate(rot);
 
-      traceClosedHarmonicContour(ctx, memRadius, mem.harmonics, t, wobbleDepth, 96);
+      traceClosedHarmonicContour(ctx, memRadius, mem.harmonics, t, wobbleDepth, contourSteps);
 
       // Translucent volumetric interior with Fresnel-like edge brightening.
       ctx.globalCompositeOperation = "screen";
-      ctx.filter = "none";
       const fillAlpha = (mem.fillAlpha * (0.48 + 0.52 * openEase) + 0.16 * beatEnergy) * wallpaperFactor;
       const bodyGrad = ctx.createRadialGradient(
         -memRadius * 0.28, -memRadius * 0.28, memRadius * 0.05,
@@ -826,7 +1070,7 @@ class WaveVisualizer {
       bodyGrad.addColorStop(0, rgbaColor(highlightTone, Math.min(0.32, fillAlpha * 0.85)));
       bodyGrad.addColorStop(0.54, rgbaColor(baseTone, Math.min(0.18, fillAlpha * 0.36)));
       bodyGrad.addColorStop(0.84, rgbaColor(baseTone, Math.min(0.36, fillAlpha * 0.92)));
-      bodyGrad.addColorStop(1, rgbaColor(rimTone, Math.min(0.52, fillAlpha * 1.35)));
+      bodyGrad.addColorStop(1, rgbaColor(rimTone, Math.min(0.45, fillAlpha * 1.35)));
       ctx.fillStyle = bodyGrad;
       ctx.fill();
 
@@ -848,21 +1092,35 @@ class WaveVisualizer {
       ctx.lineJoin = "round";
       ctx.lineCap = "round";
 
-      // Soft outer rim bloom.
-      ctx.filter = "blur(5px)";
-      ctx.lineWidth = mem.rimWidth * 3.4 * (1 + 0.35 * beatEnergy);
-      ctx.strokeStyle = rimGrad;
-      ctx.stroke();
+      if (!mobile) {
+        // Soft outer rim bloom.
+        ctx.filter = "blur(5px)";
+        ctx.lineWidth = mem.rimWidth * 3.4 * (1 + 0.35 * beatEnergy);
+        ctx.strokeStyle = rimGrad;
+        ctx.stroke();
 
-      // Crisp-feathered liquid contour highlight.
-      ctx.filter = "blur(0.75px)";
-      ctx.lineWidth = mem.rimWidth * (1 + 0.25 * beatEnergy);
-      ctx.strokeStyle = rimGrad;
-      ctx.stroke();
+        // Crisp-feathered liquid contour highlight.
+        ctx.filter = "blur(0.75px)";
+        ctx.lineWidth = mem.rimWidth * (1 + 0.25 * beatEnergy);
+        ctx.strokeStyle = rimGrad;
+        ctx.stroke();
+      } else {
+        // Lightweight dual-stroke rim halo avoids filter/shadowBlur overhead on mobile WebView GPUs.
+        ctx.strokeStyle = rimGrad;
+        ctx.globalAlpha = 0.42;
+        ctx.lineWidth = mem.rimWidth * 2.8 * (1 + 0.32 * beatEnergy);
+        ctx.stroke();
+
+        ctx.globalAlpha = 1;
+        ctx.lineWidth = mem.rimWidth * (1 + 0.25 * beatEnergy);
+        ctx.stroke();
+      }
 
       ctx.restore();
     }
 
-    ctx.filter = "none";
+    if (!mobile && ctx.filter && ctx.filter !== "none") {
+      ctx.filter = "none";
+    }
   }
 }

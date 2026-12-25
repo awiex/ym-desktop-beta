@@ -13,8 +13,6 @@ mod wallpaper;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
-#[cfg(windows)]
-use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -49,24 +47,37 @@ use ym_core::audio_cache::AudioCacheStatus;
 use ym_core::engine::{PlaylistEdit, PlaylistEditResult, PlaylistTrackList, QueueEdit};
 use ym_core::offline::OfflineLibrary;
 use ym_core::{
-    Album, AppCommand, AppSettings, AudioQuality, CatalogRequest, DiscordPreferences,
-    DiscordStatus, EngineEvent, EngineHandle, EqualizerConfig, PlaybackPhase, Playlist, RepeatMode,
-    SearchArtist, SearchResults, Track, build_oauth_authorize_url, extract_token_from_redirect,
-    spawn_engine,
+    Album, AppCommand, AppSettings, AudioDeviceList, AudioQuality, CatalogRequest,
+    DiscordPreferences, DiscordStatus, EngineEvent, EngineHandle, EqualizerConfig, PlaybackPhase,
+    Playlist, RepeatMode, SearchArtist, SearchResults, StreamFormat, Track,
+    build_oauth_authorize_url, extract_token_from_redirect, spawn_engine,
 };
+
+#[cfg(windows)]
+const BG_POSITION_INTERVAL: Duration = Duration::from_millis(1500);
+
+#[cfg(windows)]
+#[derive(Clone)]
+struct TrayMenuItems {
+    track: MenuItem<tauri::Wry>,
+    toggle: MenuItem<tauri::Wry>,
+    prev: MenuItem<tauri::Wry>,
+    next: MenuItem<tauri::Wry>,
+    like: MenuItem<tauri::Wry>,
+}
 
 struct AppState {
     engine: EngineHandle,
     #[cfg(windows)]
     _smtc: Arc<Mutex<Option<MediaControls>>>,
     #[cfg(windows)]
+    tray_menu: Mutex<Option<TrayMenuItems>>,
+    #[cfg(windows)]
     close_action: Mutex<Option<bool>>,
     exiting: AtomicBool,
     shutdown_finished: AtomicBool,
     #[cfg(windows)]
-    unboxing_epoch: AtomicU64,
-    #[cfg(windows)]
-    unboxing_open: tokio::sync::Mutex<()>,
+    window_active: AtomicBool,
 }
 
 #[cfg(windows)]
@@ -84,14 +95,18 @@ fn show_main_window(app: &AppHandle) {
         if let Err(error) = result {
             warn!("не удалось открыть окно из трея: {error}");
         }
-        let visible =
-            window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false);
+        let visible = main_window_visible(&window);
+        app.state::<AppState>()
+            .window_active
+            .store(visible, Ordering::Relaxed);
         let _ = window.emit("ym://wallpaper-visible", visible);
+        let _ = window.emit("ym://window-active", visible);
     }
 }
 
 #[cfg(windows)]
-fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
+fn setup_tray(app: &AppHandle) -> tauri::Result<TrayMenuItems> {
+    let track = MenuItem::with_id(app, "tray-track", "Нет активного трека", false, None::<&str>)?;
     let open = MenuItem::with_id(
         app,
         "tray-open",
@@ -99,18 +114,26 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         true,
         None::<&str>,
     )?;
-    let toggle = MenuItem::with_id(app, "tray-toggle", "Пауза / Продолжить", true, None::<&str>)?;
-    let next = MenuItem::with_id(app, "tray-next", "Следующий трек", true, None::<&str>)?;
-    let prev = MenuItem::with_id(app, "tray-prev", "Предыдущий трек", true, None::<&str>)?;
+    let mini = MenuItem::with_id(app, "tray-mini", "Мини-плеер", true, None::<&str>)?;
+    let wave = MenuItem::with_id(app, "tray-wave", "Запустить Мою волну", true, None::<&str>)?;
+    let toggle = MenuItem::with_id(app, "tray-toggle", "Пауза / Продолжить", false, None::<&str>)?;
+    let prev = MenuItem::with_id(app, "tray-prev", "Предыдущий трек", false, None::<&str>)?;
+    let next = MenuItem::with_id(app, "tray-next", "Следующий трек", false, None::<&str>)?;
+    let like = MenuItem::with_id(app, "tray-like", "Нравится ♥", false, None::<&str>)?;
     let quit = MenuItem::with_id(app, "tray-quit", "Выйти", true, None::<&str>)?;
     let menu = Menu::with_items(
         app,
         &[
+            &track,
+            &PredefinedMenuItem::separator(app)?,
             &open,
+            &mini,
+            &wave,
             &PredefinedMenuItem::separator(app)?,
             &toggle,
-            &next,
             &prev,
+            &next,
+            &like,
             &PredefinedMenuItem::separator(app)?,
             &quit,
         ],
@@ -134,10 +157,18 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         .on_menu_event(|app, event| {
             let command = match event.id().as_ref() {
                 "tray-open" => return show_main_window(app),
+                "tray-mini" => {
+                    if let Err(error) = toggle_mini_player_inner(app) {
+                        warn!("не удалось переключить мини-плеер из трея: {error}");
+                    }
+                    return;
+                }
+                "tray-wave" => AppCommand::StartMyWave,
                 "tray-quit" => return app.exit(0),
                 "tray-toggle" => AppCommand::TogglePause,
                 "tray-next" => AppCommand::Next,
                 "tray-prev" => AppCommand::Prev,
+                "tray-like" => AppCommand::ToggleCurrentTrackLike,
                 _ => return,
             };
             let engine = app.state::<AppState>().engine.clone();
@@ -151,7 +182,66 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         builder = builder.icon(icon.clone());
     }
     builder.build(app)?;
-    Ok(())
+    Ok(TrayMenuItems {
+        track,
+        toggle,
+        prev,
+        next,
+        like,
+    })
+}
+
+#[cfg(windows)]
+fn tray_menu_track_label(track: Option<&Track>) -> String {
+    let Some(track) = track else {
+        return "Нет активного трека".to_owned();
+    };
+    let artist = track.artists_display();
+    let full = if artist.is_empty() {
+        track.title.clone()
+    } else {
+        format!("{artist} — {}", track.title)
+    };
+    let mut chars = full.chars();
+    let truncated: String = chars.by_ref().take(54).collect();
+    if chars.next().is_some() {
+        format!("{truncated}…")
+    } else {
+        truncated
+    }
+}
+
+#[cfg(windows)]
+fn sync_tray_menu(
+    app: &AppHandle,
+    track: Option<&Track>,
+    phase: PlaybackPhase,
+    liked: bool,
+) {
+    let state = app.state::<AppState>();
+    let Ok(guard) = state.tray_menu.lock() else {
+        return;
+    };
+    let Some(items) = guard.as_ref() else {
+        return;
+    };
+    let active = track.is_some();
+    let _ = items.track.set_text(tray_menu_track_label(track));
+    let toggle_label = match phase {
+        PlaybackPhase::Playing => "Пауза",
+        PlaybackPhase::Paused => "Продолжить",
+        _ => "Пауза / Продолжить",
+    };
+    let _ = items.toggle.set_text(toggle_label);
+    let _ = items.toggle.set_enabled(active);
+    let _ = items.prev.set_enabled(active);
+    let _ = items.next.set_enabled(active);
+    let _ = items.like.set_enabled(active);
+    let _ = items.like.set_text(if active && liked {
+        "Нравится ♥ (в любимом)"
+    } else {
+        "Нравится ♥"
+    });
 }
 
 #[cfg(windows)]
@@ -224,6 +314,7 @@ enum UiPayload {
     QueueUpdated {
         tracks: Vec<Track>,
         current_index: Option<usize>,
+        next_track: Option<Track>,
         revision: u64,
     },
     ViewTracksLoaded {
@@ -280,8 +371,12 @@ enum UiPayload {
     },
     PlaybackState {
         track: Option<Track>,
+        next_track: Option<Track>,
         position_ms: u64,
         phase: PlaybackPhase,
+    },
+    StreamFormat {
+        format: StreamFormat,
     },
     PlaybackOptions {
         repeat: RepeatMode,
@@ -345,6 +440,65 @@ fn open_profile_link(app: AppHandle, destination: ProfileDestination) -> Result<
     app.opener()
         .open_url(url, None::<&str>)
         .map_err(|error| format!("Не удалось открыть ссылку в браузере: {error}"))
+}
+
+#[tauri::command]
+fn open_releases_page(app: AppHandle) -> Result<(), String> {
+    app.opener()
+        .open_url(
+            "https://github.com/awiex/ym-desktop-beta/releases/latest",
+            None::<&str>,
+        )
+        .map_err(|error| format!("Не удалось открыть страницу релизов: {error}"))
+}
+
+#[tauri::command]
+async fn toggle_current_track_like(state: State<'_, AppState>) -> Result<(), String> {
+    state
+        .engine
+        .send(AppCommand::ToggleCurrentTrackLike)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[cfg(windows)]
+fn toggle_mini_player_inner(app: &AppHandle) -> Result<bool, String> {
+    if let Some(window) = app.get_webview_window("mini") {
+        let _ = window.close();
+        return Ok(false);
+    }
+    tauri::WebviewWindowBuilder::new(app, "mini", tauri::WebviewUrl::App("mini.html".into()))
+        .title("YM Beta — Мини-плеер")
+        .inner_size(380.0, 148.0)
+        .min_inner_size(340.0, 140.0)
+        .resizable(false)
+        .maximizable(false)
+        .always_on_top(true)
+        .transparent(false)
+        .build()
+        .map_err(|error| format!("Не удалось открыть мини-плеер: {error}"))?;
+    Ok(true)
+}
+
+#[tauri::command]
+fn toggle_mini_player(app: AppHandle) -> Result<bool, String> {
+    #[cfg(windows)]
+    {
+        toggle_mini_player_inner(&app)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+fn show_main_from_mini(app: AppHandle) {
+    #[cfg(windows)]
+    show_main_window(&app);
+    #[cfg(not(windows))]
+    let _ = app;
 }
 
 const OAUTH_CALLBACK: &str = "https://music.yandex.ru/oauth";
@@ -424,13 +578,17 @@ async fn open_oauth_window(app: AppHandle, state: State<'_, AppState>) -> Result
     Ok(())
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 #[tauri::command]
 async fn open_oauth_window(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let oauth_state = Uuid::new_v4().to_string();
     let url = build_oauth_authorize_url(OAUTH_CALLBACK, &oauth_state)
         .map_err(|error| error.to_string())?;
-    if let Some(callback) = android::show(&app, &url, true).await? {
+    #[cfg(target_os = "android")]
+    let callback = android::show(&app, &url, true).await?;
+    #[cfg(target_os = "ios")]
+    let callback = tauri_plugin_ym_ios::show_oauth(&app, &url).await?;
+    if let Some(callback) = callback {
         let callback = tauri::Url::parse(&callback).map_err(|error| error.to_string())?;
         let token = token_from_oauth_callback(&callback, &oauth_state)
             .ok_or("Яндекс вернул неподтверждённый ответ авторизации.")?;
@@ -444,6 +602,12 @@ async fn open_oauth_window(app: AppHandle, state: State<'_, AppState>) -> Result
             .map_err(|error| error.to_string())?;
     }
     Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "android", target_os = "ios")))]
+#[tauri::command]
+async fn open_oauth_window(_app: AppHandle, _state: State<'_, AppState>) -> Result<(), String> {
+    Err("OAuth-окно не поддерживается на этой платформе".to_owned())
 }
 
 #[tauri::command]
@@ -797,8 +961,12 @@ fn apply_close_action(app: &AppHandle, close_to_tray: bool) -> Result<(), String
     let window = app
         .get_webview_window("main")
         .ok_or("Главное окно недоступно")?;
+    app.state::<AppState>()
+        .window_active
+        .store(false, Ordering::Relaxed);
     window.hide().map_err(|error| error.to_string())?;
     let _ = window.emit("ym://wallpaper-visible", false);
+    let _ = window.emit("ym://window-active", false);
     let engine = app.state::<AppState>().engine.clone();
     tauri::async_runtime::spawn(async move {
         let _ = engine.send(AppCommand::SaveSession).await;
@@ -1012,213 +1180,8 @@ fn allow_offline_covers(app: &AppHandle, library: OfflineLibrary) -> OfflineLibr
 }
 
 #[cfg(windows)]
-const UNBOXING_WEBVIEW: &str = "unboxing-embed";
-const UNBOXING_URL: &str = "https://music.yandex.ru/slides/special/unboxing2026";
-
-#[cfg(windows)]
-fn unboxing_bounds(window: &tauri::Window, physical_size: tauri::PhysicalSize<u32>) -> tauri::Rect {
-    let logical = physical_size.to_logical::<f64>(window.scale_factor().unwrap_or(1.0));
-    let height = (logical.height - 40.0).clamp(320.0, 920.0);
-    let width = (height * 9.0 / 16.0 + 96.0)
-        .min(logical.width - 120.0)
-        .max(320.0);
-    tauri::Rect {
-        position: tauri::LogicalPosition::new(
-            (logical.width - width) / 2.0,
-            (logical.height - height) / 2.0,
-        )
-        .into(),
-        size: tauri::LogicalSize::new(width, height).into(),
-    }
-}
-
-#[cfg(windows)]
-fn unboxing_returned_home(url: &tauri::Url) -> bool {
-    url.origin().ascii_serialization() == "https://music.yandex.ru"
-        && url.username().is_empty()
-        && url.password().is_none()
-        && matches!(url.path(), "/" | "/home" | "/home/")
-}
-
-#[cfg(windows)]
-fn unboxing_navigation_allowed(url: &tauri::Url) -> bool {
-    match url.scheme() {
-        "about" => url.as_str() == "about:blank",
-        "blob" => url
-            .origin()
-            .ascii_serialization()
-            .parse::<tauri::Url>()
-            .is_ok_and(|origin| origin.scheme() == "https" && unboxing_navigation_allowed(&origin)),
-        "https" => {
-            let Some(host) = url.host_str() else {
-                return false;
-            };
-            if host == "ya.ru" {
-                return true;
-            }
-            let Some((service, domain)) = host.split_once(".yandex.") else {
-                return false;
-            };
-            matches!(
-                service,
-                "music" | "passport" | "sso.passport" | "id" | "oauth"
-            ) && matches!(
-                domain,
-                "ru" | "com"
-                    | "com.tr"
-                    | "by"
-                    | "kz"
-                    | "uz"
-                    | "kg"
-                    | "az"
-                    | "am"
-                    | "ge"
-                    | "md"
-                    | "tj"
-                    | "tm"
-            )
-        }
-        _ => false,
-    }
-}
-
-#[cfg(windows)]
 fn main_window_visible(window: &tauri::Window) -> bool {
     window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false)
-}
-
-#[cfg(windows)]
-fn dismiss_unboxing(window: &tauri::Window) {
-    window
-        .state::<AppState>()
-        .unboxing_epoch
-        .fetch_add(1, Ordering::Relaxed);
-    if let Some(webview) = window.app_handle().get_webview(UNBOXING_WEBVIEW) {
-        let _ = webview.close();
-    }
-    let _ = window.emit("ym://unboxing-closed", ());
-}
-
-#[cfg(windows)]
-#[tauri::command]
-async fn open_unboxing_overlay(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    url: String,
-) -> Result<(), String> {
-    let url = if url.is_empty() { UNBOXING_URL } else { &url };
-    let parsed = tauri::Url::parse(url).map_err(|error| error.to_string())?;
-    if parsed.scheme() != "https" || parsed.host_str() != Some("music.yandex.ru") {
-        return Err("Для «Распаковки» разрешены только HTTPS-ссылки music.yandex.ru.".into());
-    }
-    let _opening = state.unboxing_open.lock().await;
-    let epoch = state.unboxing_epoch.load(Ordering::Relaxed);
-    let main_window = app.get_window("main").ok_or("Главное окно недоступно.")?;
-    let can_open = || {
-        main_window_visible(&main_window) && state.unboxing_epoch.load(Ordering::Relaxed) == epoch
-    };
-    if !can_open() {
-        return Err("Главное окно скрыто.".into());
-    }
-    state
-        .engine
-        .send(AppCommand::Pause)
-        .await
-        .map_err(|error| error.to_string())?;
-    if !can_open() {
-        return Err("Открытие «Распаковки» отменено.".into());
-    }
-    let size = main_window
-        .inner_size()
-        .map_err(|error| error.to_string())?;
-    let bounds = unboxing_bounds(&main_window, size);
-    let webview = if let Some(webview) = app.get_webview(UNBOXING_WEBVIEW) {
-        webview
-            .set_bounds(bounds)
-            .map_err(|error| error.to_string())?;
-        webview.show().map_err(|error| error.to_string())?;
-        webview
-    } else {
-        let overlay_window = main_window.clone();
-        let builder =
-            tauri::webview::WebviewBuilder::new(UNBOXING_WEBVIEW, WebviewUrl::External(parsed))
-                .initialization_script_for_all_frames(concat!(
-                    include_str!("unboxing-navigation.js"),
-                    include_str!("unboxing-layout.js"),
-                ))
-                .on_navigation(move |url| {
-                    if !unboxing_returned_home(url) {
-                        return unboxing_navigation_allowed(url);
-                    }
-                    let window = overlay_window.clone();
-                    tauri::async_runtime::spawn(async move {
-                        let state = window.state::<AppState>();
-                        let _opening = state.unboxing_open.lock().await;
-                        if state.unboxing_epoch.load(Ordering::Relaxed) != epoch {
-                            return;
-                        }
-                        dismiss_unboxing(&window);
-                        if let Some(webview) = window.app_handle().get_webview("main") {
-                            let _ = webview.set_focus();
-                        }
-                    });
-                    false
-                })
-                .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny);
-        main_window
-            .add_child(builder, bounds.position, bounds.size)
-            .map_err(|error| error.to_string())?
-    };
-    if !can_open() {
-        let _ = webview.close();
-        return Err("Открытие «Распаковки» отменено.".into());
-    }
-    webview.set_focus().map_err(|error| error.to_string())
-}
-
-#[cfg(windows)]
-#[tauri::command]
-async fn close_unboxing_overlay(app: AppHandle) -> Result<(), String> {
-    let state = app.state::<AppState>();
-    let _opening = state.unboxing_open.lock().await;
-    state.unboxing_epoch.fetch_add(1, Ordering::Relaxed);
-    if let Some(webview) = app.get_webview(UNBOXING_WEBVIEW) {
-        let _ = webview.close();
-    }
-    if let Some(window) = app.get_window("main")
-        && main_window_visible(&window)
-    {
-        window.set_focus().map_err(|error| error.to_string())?;
-        if let Some(webview) = app.get_webview("main") {
-            webview.set_focus().map_err(|error| error.to_string())?;
-        }
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "android")]
-#[tauri::command]
-async fn open_unboxing_overlay(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    url: String,
-) -> Result<(), String> {
-    if !url.is_empty() && url != UNBOXING_URL {
-        return Err("Недопустимая ссылка на «Распаковку».".into());
-    }
-    state
-        .engine
-        .send(AppCommand::Pause)
-        .await
-        .map_err(|error| error.to_string())?;
-    android::show(&app, UNBOXING_URL, false).await?;
-    Ok(())
-}
-
-#[cfg(target_os = "android")]
-#[tauri::command]
-async fn close_unboxing_overlay(app: AppHandle) -> Result<(), String> {
-    android::close(&app).await
 }
 
 #[tauri::command]
@@ -1490,6 +1453,41 @@ async fn set_equalizer(
 }
 
 #[tauri::command]
+async fn set_crossfade_secs(
+    state: State<'_, AppState>,
+    secs: u8,
+) -> Result<(), String> {
+    state
+        .engine
+        .send(AppCommand::SetCrossfadeSecs(secs))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn list_audio_devices(state: State<'_, AppState>) -> Result<AudioDeviceList, String> {
+    let (reply, rx) = tokio::sync::oneshot::channel();
+    state
+        .engine
+        .send(AppCommand::ListAudioDevices(reply))
+        .await
+        .map_err(|e| e.to_string())?;
+    rx.await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_audio_device(
+    state: State<'_, AppState>,
+    device_name: Option<String>,
+) -> Result<(), String> {
+    state
+        .engine
+        .send(AppCommand::SetAudioDevice(device_name))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn set_discord_client_id(
     state: State<'_, AppState>,
     client_id: String,
@@ -1600,7 +1598,7 @@ fn init_smtc(app: &AppHandle, engine: EngineHandle) -> Option<MediaControls> {
     if let Err(err) = controls.attach(move |event: MediaControlEvent| {
         let cmd = match event {
             MediaControlEvent::Play => Some(AppCommand::Play),
-            MediaControlEvent::Pause => Some(AppCommand::Pause),
+            MediaControlEvent::Pause | MediaControlEvent::Stop => Some(AppCommand::Pause),
             MediaControlEvent::Toggle => Some(AppCommand::TogglePause),
             MediaControlEvent::Next => Some(AppCommand::Next),
             MediaControlEvent::Previous => Some(AppCommand::Prev),
@@ -1747,18 +1745,34 @@ fn update_smtc(
         let album = t.primary_album();
         let cover = t
             .raw_cover_uri()
-            .map(|uri| YandexMusicClient::format_cover_url(uri, Some(400)));
+            .map(|uri| YandexMusicClient::format_cover_url(uri, Some(400)))
+            .filter(|url| url.starts_with("https://") || url.starts_with("http://"));
         let duration = t.duration_ms.map(Duration::from_millis);
-        let _ = controls.set_metadata(MediaMetadata {
+        if let Err(err) = controls.set_metadata(MediaMetadata {
             title: Some(&t.title),
             artist: Some(&artist),
             album,
             cover_url: cover.as_deref(),
             duration,
-        });
+        }) {
+            warn!("ошибка обновления SMTC с обложкой: {err}");
+            if cover.is_some()
+                && let Err(fallback_err) = controls.set_metadata(MediaMetadata {
+                    title: Some(&t.title),
+                    artist: Some(&artist),
+                    album,
+                    cover_url: None,
+                    duration,
+                })
+            {
+                warn!("ошибка обновления SMTC без обложки: {fallback_err}");
+            }
+        }
     }
-    if let Some(playback) = update.playback {
-        let _ = controls.set_playback(playback);
+    if let Some(playback) = update.playback
+        && let Err(err) = controls.set_playback(playback)
+    {
+        warn!("ошибка обновления статуса SMTC: {err}");
     }
 }
 
@@ -1799,10 +1813,16 @@ fn spawn_ui_bridge(
     tauri::async_runtime::spawn(async move {
         #[cfg(target_os = "android")]
         let mut android_media = android_playback::MediaSync::new(engine.clone());
+        #[cfg(target_os = "ios")]
+        let mut ios_media = tauri_plugin_ym_ios::IosMediaSync::new(engine.clone());
         #[cfg(windows)]
         let mut smtc_sync = SmtcSync::default();
         #[cfg(windows)]
         let mut last_tooltip = TRAY_TITLE.to_owned();
+        #[cfg(windows)]
+        let mut last_bg_position_emit: Option<Instant> = None;
+        #[cfg(windows)]
+        let mut tray_track_id: Option<String> = None;
 
         loop {
             let evt = match rx.recv().await {
@@ -1831,7 +1851,21 @@ fn spawn_ui_bridge(
                 },
                 EngineEvent::SignedOut => {
                     #[cfg(windows)]
-                    update_smtc(&smtc, &mut smtc_sync, None, Duration::ZERO, true);
+                    {
+                        tray_track_id = None;
+                        sync_tray_menu(&app, None, PlaybackPhase::Idle, false);
+                        if last_tooltip != TRAY_TITLE {
+                            if let Some(tray) = app.tray_by_id(TRAY_ID) {
+                                let _ = tray.set_tooltip(Some(TRAY_TITLE));
+                            }
+                            last_tooltip = TRAY_TITLE.to_owned();
+                        }
+                        update_smtc(&smtc, &mut smtc_sync, None, Duration::ZERO, true);
+                    }
+                    #[cfg(target_os = "ios")]
+                    ios_media
+                        .state(&app, None, Duration::ZERO, PlaybackPhase::Idle, false)
+                        .await;
                     UiPayload::SignedOut
                 }
                 EngineEvent::SettingsUpdated(settings) => UiPayload::SettingsUpdated { settings },
@@ -1854,7 +1888,13 @@ fn spawn_ui_bridge(
                     connected,
                     last_error,
                 },
-                EngineEvent::WaveSpectrum(spectrum) => UiPayload::WaveSpectrum { spectrum },
+                EngineEvent::WaveSpectrum(spectrum) => {
+                    #[cfg(windows)]
+                    if !app.state::<AppState>().window_active.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    UiPayload::WaveSpectrum { spectrum }
+                }
                 EngineEvent::WaveState {
                     station,
                     active,
@@ -1869,10 +1909,12 @@ fn spawn_ui_bridge(
                 EngineEvent::QueueUpdated {
                     tracks,
                     current_index,
+                    next_track,
                     revision,
                 } => UiPayload::QueueUpdated {
                     tracks,
                     current_index,
+                    next_track,
                     revision,
                 },
                 EngineEvent::ViewTracksLoaded {
@@ -1932,7 +1974,6 @@ fn spawn_ui_bridge(
                 EngineEvent::LandingPreview { request_id, feed } => {
                     UiPayload::LandingPreview { request_id, feed }
                 }
-                EngineEvent::YearRecapLoaded(_) => continue,
                 EngineEvent::RequestFailed {
                     request_id,
                     message,
@@ -1941,6 +1982,19 @@ fn spawn_ui_bridge(
                     message,
                 },
                 EngineEvent::TrackLikeUpdated { track_id, liked } => {
+                    #[cfg(windows)]
+                    if tray_track_id.as_deref() == Some(track_id.as_str()) {
+                        let state = app.state::<AppState>();
+                        if let Ok(guard) = state.tray_menu.lock()
+                            && let Some(items) = guard.as_ref()
+                        {
+                            let _ = items.like.set_text(if liked {
+                                "Нравится ♥ (в любимом)"
+                            } else {
+                                "Нравится ♥"
+                            });
+                        }
+                    }
                     UiPayload::TrackLikeUpdated { track_id, liked }
                 }
                 EngineEvent::PlaylistTracksChanged { uid, kind } => {
@@ -1951,12 +2005,16 @@ fn spawn_ui_bridge(
                 }
                 EngineEvent::PlaybackState {
                     track,
+                    track_liked,
+                    next_track,
                     position,
                     phase,
                     play_when_ready,
                 } => {
                     #[cfg(windows)]
                     {
+                        tray_track_id = track.as_ref().map(|t| t.id.clone());
+                        sync_tray_menu(&app, track.as_ref(), phase, track_liked);
                         let tooltip = tray_tooltip(
                             track.as_ref().filter(|_| phase == PlaybackPhase::Playing),
                         );
@@ -1970,32 +2028,60 @@ fn spawn_ui_bridge(
                             &smtc,
                             &mut smtc_sync,
                             track.as_ref().filter(|_| {
-                                matches!(phase, PlaybackPhase::Playing | PlaybackPhase::Paused)
+                                matches!(
+                                    phase,
+                                    PlaybackPhase::Loading
+                                        | PlaybackPhase::Playing
+                                        | PlaybackPhase::Paused
+                                )
                             }),
                             position,
-                            phase == PlaybackPhase::Paused,
+                            phase == PlaybackPhase::Paused || !play_when_ready,
                         );
                     }
                     #[cfg(target_os = "android")]
                     android_media
                         .state(&app, track.as_ref(), position, phase, play_when_ready)
                         .await;
-                    #[cfg(not(target_os = "android"))]
+                    #[cfg(target_os = "ios")]
+                    ios_media
+                        .state(&app, track.as_ref(), position, phase, play_when_ready)
+                        .await;
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
                     let _ = play_when_ready;
+                    #[cfg(not(windows))]
+                    let _ = track_liked;
                     UiPayload::PlaybackState {
                         track,
+                        next_track,
                         position_ms: position.as_millis() as u64,
                         phase,
                     }
                 }
+                EngineEvent::StreamFormat(format) => UiPayload::StreamFormat { format },
                 EngineEvent::PlaybackOptions { repeat, shuffle } => {
                     UiPayload::PlaybackOptions { repeat, shuffle }
                 }
                 EngineEvent::PlaybackPosition(position) => {
                     #[cfg(windows)]
-                    update_smtc_position(&smtc, &mut smtc_sync, position);
+                    {
+                        update_smtc_position(&smtc, &mut smtc_sync, position);
+                        if !app.state::<AppState>().window_active.load(Ordering::Relaxed) {
+                            let now = Instant::now();
+                            if last_bg_position_emit.is_some_and(|prev| {
+                                now.saturating_duration_since(prev) < BG_POSITION_INTERVAL
+                            }) {
+                                continue;
+                            }
+                            last_bg_position_emit = Some(now);
+                        } else {
+                            last_bg_position_emit = None;
+                        }
+                    }
                     #[cfg(target_os = "android")]
                     android_media.position(&app, position).await;
+                    #[cfg(target_os = "ios")]
+                    ios_media.position(&app, position).await;
                     UiPayload::PlaybackPosition {
                         position_ms: position.as_millis() as u64,
                     }
@@ -2045,15 +2131,16 @@ fn resolve_log_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("app.log"))
 }
 
-#[cfg(target_os = "android")]
-static ANDROID_LOG_FILE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+#[cfg(any(target_os = "android", target_os = "ios"))]
+static MOBILE_LOG_FILE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
-#[cfg(target_os = "android")]
+#[cfg(not(windows))]
 fn resolve_log_path() -> PathBuf {
-    ANDROID_LOG_FILE
-        .get()
-        .cloned()
-        .unwrap_or_else(|| PathBuf::from("app.log"))
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    if let Some(path) = MOBILE_LOG_FILE.get() {
+        return path.clone();
+    }
+    PathBuf::from("app.log")
 }
 
 struct SharedLogFile(Arc<Mutex<Option<File>>>);
@@ -2094,7 +2181,11 @@ fn init_file_logging() {
     if let Ok(meta) = fs::metadata(&path)
         && meta.len() > 2 * 1024 * 1024
     {
-        let _ = fs::write(&path, "");
+        let backup = path.with_extension("log.1");
+        let _ = fs::remove_file(&backup);
+        if fs::rename(&path, &backup).is_err() {
+            let _ = fs::write(&path, "");
+        }
     }
     let file = OpenOptions::new()
         .create(true)
@@ -2109,14 +2200,28 @@ fn init_file_logging() {
         .try_init();
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 #[tauri::mobile_entry_point]
-fn android_main() {
+fn mobile_main() {
     run_app().expect("Не удалось запустить YM Beta");
+}
+
+#[cfg(windows)]
+fn apply_background_process_priority() -> Result<(), std::io::Error> {
+    use windows_sys::Win32::System::Threading::{
+        BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, SetPriorityClass,
+    };
+    // SAFETY: `GetCurrentProcess` returns a pseudo-handle valid for the current process.
+    if unsafe { SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 #[tokio::main]
 pub async fn run_app() -> anyhow::Result<()> {
+    #[cfg(windows)]
+    let priority_result = apply_background_process_priority();
     tauri::async_runtime::set(tokio::runtime::Handle::current());
 
     let builder = tauri::Builder::default().plugin(tauri_plugin_dialog::init());
@@ -2126,6 +2231,8 @@ pub async fn run_app() -> anyhow::Result<()> {
     }));
     #[cfg(target_os = "android")]
     let builder = builder.plugin(android::init()).plugin(android_playback::init());
+    #[cfg(target_os = "ios")]
+    let builder = builder.plugin(tauri_plugin_ym_ios::init());
 
     let builder = builder
         .plugin(
@@ -2135,14 +2242,21 @@ pub async fn run_app() -> anyhow::Result<()> {
         )
         .setup(move |app| {
             let data_dir = app.path().app_data_dir()?;
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "android", target_os = "ios"))]
             {
                 fs::create_dir_all(&data_dir)?;
-                AppSettings::init_android_data_dir(data_dir.clone());
-                let _ = ANDROID_LOG_FILE.set(data_dir.join("app.log"));
+                AppSettings::init_mobile_data_dir(data_dir.clone());
+                let _ = MOBILE_LOG_FILE.set(data_dir.join("app.log"));
+                #[cfg(target_os = "android")]
                 ym_core::auth::init_android_credentials()?;
+                #[cfg(target_os = "ios")]
+                ym_core::auth::init_ios_credentials()?;
             }
             init_file_logging();
+            #[cfg(windows)]
+            if let Err(error) = priority_result {
+                warn!("не удалось понизить приоритет процесса: {error}");
+            }
             let settings = AppSettings::load();
             #[cfg(windows)]
             let close_action = settings
@@ -2157,19 +2271,22 @@ pub async fn run_app() -> anyhow::Result<()> {
                 #[cfg(windows)]
                 _smtc: smtc.clone(),
                 #[cfg(windows)]
+                tray_menu: Mutex::new(None),
+                #[cfg(windows)]
                 close_action: Mutex::new(close_action),
                 exiting: AtomicBool::new(false),
                 shutdown_finished: AtomicBool::new(false),
                 #[cfg(windows)]
-                unboxing_epoch: AtomicU64::new(0),
-                #[cfg(windows)]
-                unboxing_open: tokio::sync::Mutex::new(()),
+                window_active: AtomicBool::new(!autostart::launched_minimized()),
             });
             app.manage(wallpaper::WallpaperStore::open(data_dir.clone()));
             app.manage(Arc::new(interface_font::FontStore::open(data_dir)));
             #[cfg(windows)]
             {
-                setup_tray(app.handle())?;
+                let tray_items = setup_tray(app.handle())?;
+                if let Ok(mut guard) = app.state::<AppState>().tray_menu.lock() {
+                    *guard = Some(tray_items);
+                }
                 let controls = init_smtc(app.handle(), engine.clone());
                 if let Ok(mut guard) = smtc.lock() {
                     *guard = controls;
@@ -2178,11 +2295,15 @@ pub async fn run_app() -> anyhow::Result<()> {
                 if autostart::launched_minimized()
                     && let Some(window) = app.get_webview_window("main")
                 {
+                    app.state::<AppState>()
+                        .window_active
+                        .store(false, Ordering::Relaxed);
                     let _ = window.hide();
                     let _ = window.emit("ym://wallpaper-visible", false);
+                    let _ = window.emit("ym://window-active", false);
                 }
             }
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "android", target_os = "ios"))]
             spawn_ui_bridge(app.handle().clone(), rx, engine);
             Ok(())
         });
@@ -2196,22 +2317,17 @@ pub async fn run_app() -> anyhow::Result<()> {
             )
         {
             let visible = main_window_visible(window);
-            if !visible {
-                dismiss_unboxing(window);
-            } else if let tauri::WindowEvent::Resized(size) = event
-                && size.width > 0
-                && size.height > 0
-                && let Some(webview) = window.app_handle().get_webview(UNBOXING_WEBVIEW)
-            {
-                let _ = webview.set_bounds(unboxing_bounds(window, *size));
-            }
+            window
+                .state::<AppState>()
+                .window_active
+                .store(visible, Ordering::Relaxed);
             let _ = window.emit("ym://wallpaper-visible", visible);
+            let _ = window.emit("ym://window-active", visible);
         }
         if window.label() == "main"
             && let tauri::WindowEvent::CloseRequested { api, .. } = event
         {
             api.prevent_close();
-            dismiss_unboxing(window);
             let state = window.state::<AppState>();
             if state.exiting.load(Ordering::Relaxed) {
                 return;
@@ -2270,6 +2386,9 @@ pub async fn run_app() -> anyhow::Result<()> {
             set_repeat,
             toggle_shuffle,
             set_equalizer,
+            set_crossfade_secs,
+            list_audio_devices,
+            set_audio_device,
             set_discord_client_id,
             set_discord_preferences,
             set_ui_scale,
@@ -2303,14 +2422,16 @@ pub async fn run_app() -> anyhow::Result<()> {
             reset_offline_directory,
             #[cfg(windows)]
             open_offline_directory,
-            open_unboxing_overlay,
-            close_unboxing_overlay,
             get_offline_tracks,
             download_track_offline,
             prepare_offline_playlist,
             remove_track_offline,
             read_app_logs,
             clear_app_logs,
+            toggle_mini_player,
+            show_main_from_mini,
+            toggle_current_track_like,
+            open_releases_page,
         ])
         .build(tauri::generate_context!())?
         .run(move |app_handle, event| {
@@ -2362,25 +2483,6 @@ mod tests {
         let tooltip = tray_tooltip(Some(&track));
         assert!(tooltip.starts_with("Исполнитель — 🎵"));
         assert!(tooltip.encode_utf16().count() <= 127);
-    }
-
-    #[test]
-    fn recap_home_navigation_does_not_match_slide_or_login_routes() {
-        for url in [
-            "https://music.yandex.ru/",
-            "https://music.yandex.ru/home/?ref=recap",
-        ] {
-            assert!(unboxing_returned_home(&tauri::Url::parse(url).unwrap()));
-        }
-        for url in [
-            UNBOXING_URL,
-            "https://music.yandex.ru/oauth",
-            "https://id.yandex.ru/home",
-            "http://music.yandex.ru/home",
-            "https://music.yandex.ru:444/home",
-        ] {
-            assert!(!unboxing_returned_home(&tauri::Url::parse(url).unwrap()));
-        }
     }
 
     #[test]

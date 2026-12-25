@@ -163,7 +163,7 @@ impl OfflineStore {
                 "В этой папке уже есть библиотека скачанного",
             ));
         }
-        let state = self.index.lock().unwrap();
+        let state = self.index.lock().unwrap_or_else(|e| e.into_inner());
         let index = state.as_ref().map_err(index_error)?;
         let mut files = std::collections::BTreeSet::new();
         for entry in index.tracks.values().flatten() {
@@ -181,13 +181,13 @@ impl OfflineStore {
         let mut created = Vec::new();
         let result = (|| {
             for path in &files {
-                let relative = path
-                    .strip_prefix(source)
-                    .expect("indexed files are inside offline storage");
+                let relative = path.strip_prefix(source).map_err(|_| {
+                    io::Error::other("Файл скачанного находится за пределами библиотеки")
+                })?;
                 let target = directory.join(relative);
-                let parent = target
-                    .parent()
-                    .expect("offline files have a parent directory");
+                let parent = target.parent().ok_or_else(|| {
+                    io::Error::other("Не удалось определить папку файла скачанного")
+                })?;
                 fs::create_dir_all(parent)?;
                 if !parent.canonicalize()?.starts_with(&target_root) {
                     return Err(io::Error::other(
@@ -238,7 +238,7 @@ impl OfflineStore {
     }
 
     pub fn remember_account(&self, profile: AccountAbout, token: &str) -> io::Result<()> {
-        let mut state = self.index.lock().unwrap();
+        let mut state = self.index.lock().unwrap_or_else(|e| e.into_inner());
         let index = state.as_mut().map_err(|error| index_error(error))?;
         let mut updated = index.clone();
         updated.account = Some(SavedAccount {
@@ -251,14 +251,14 @@ impl OfflineStore {
     }
 
     pub fn offline_account(&self, token: &str) -> Option<AccountAbout> {
-        let state = self.index.lock().unwrap();
+        let state = self.index.lock().unwrap_or_else(|e| e.into_inner());
         let account = state.as_ref().ok()?.account.as_ref()?;
         (account.credential_digest == digest(token.as_bytes()) && account.profile.has_plus)
             .then(|| account.profile.clone())
     }
 
     pub fn forget_account(&self, token: Option<&str>) -> io::Result<()> {
-        let mut state = self.index.lock().unwrap();
+        let mut state = self.index.lock().unwrap_or_else(|e| e.into_inner());
         let index = state.as_mut().map_err(|error| index_error(error))?;
         if index.account.as_ref().is_some_and(|account| {
             token.is_none_or(|token| account.credential_digest == digest(token.as_bytes()))
@@ -273,7 +273,7 @@ impl OfflineStore {
 
     pub fn list(&self, uid: u64) -> io::Result<OfflineLibrary> {
         let directory = self.directory()?;
-        let state = self.index.lock().unwrap();
+        let state = self.index.lock().unwrap_or_else(|e| e.into_inner());
         let index = state.as_ref().map_err(index_error)?;
         let mut result = OfflineLibrary::default();
         for entry in index.tracks.get(&uid).into_iter().flatten().rev() {
@@ -327,7 +327,7 @@ impl OfflineStore {
             return Err(io::Error::other("В плейлисте нет треков для скачивания"));
         }
 
-        let mut state = self.index.lock().unwrap();
+        let mut state = self.index.lock().unwrap_or_else(|e| e.into_inner());
         let index = state.as_mut().map_err(|error| index_error(error))?;
         let mut updated = index.clone();
         let playlists = updated.playlists.entry(uid).or_default();
@@ -375,7 +375,7 @@ impl OfflineStore {
     }
 
     fn entry(&self, uid: u64, id: &str) -> Option<Entry> {
-        let state = self.index.lock().unwrap();
+        let state = self.index.lock().unwrap_or_else(|e| e.into_inner());
         state
             .as_ref()
             .ok()?
@@ -410,7 +410,7 @@ impl OfflineStore {
         cover_bytes: Option<Vec<u8>>,
     ) -> io::Result<()> {
         let directory = self.directory()?;
-        let mut state = self.index.lock().unwrap();
+        let mut state = self.index.lock().unwrap_or_else(|e| e.into_inner());
         let index = state.as_mut().map_err(|error| index_error(error))?;
         let cover =
             cover_bytes.and_then(|bytes| CoverFormat::detect(&bytes).map(|format| (format, bytes)));
@@ -452,7 +452,7 @@ impl OfflineStore {
 
     pub fn remove(&self, uid: u64, id: Option<&str>) -> io::Result<()> {
         let directory = self.directory()?;
-        let mut state = self.index.lock().unwrap();
+        let mut state = self.index.lock().unwrap_or_else(|e| e.into_inner());
         let index = state.as_mut().map_err(|error| index_error(error))?;
         let (removed, retained): (Vec<_>, Vec<_>) = index
             .tracks
@@ -514,10 +514,10 @@ fn cover_path(directory: &Path, id: Uuid, format: CoverFormat) -> PathBuf {
 
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::io::Write;
-    fs::create_dir_all(
-        path.parent()
-            .expect("offline files have a parent directory"),
-    )?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("Не удалось определить родительскую папку"))?;
+    fs::create_dir_all(parent)?;
     let temp = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
     let result = (|| {
         let mut file = fs::OpenOptions::new()

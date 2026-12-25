@@ -4492,6 +4492,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "tauri-plugin-ym-ios"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-plugin",
+ "tokio",
+ "tracing",
+ "ym-core",
+]
+
+[[package]]
 name = "tauri-runtime"
 version = "2.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5755,10 +5768,11 @@ dependencies = [
 
 [[package]]
 name = "ym-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes",
  "android-native-keyring-store",
+ "apple-native-keyring-store",
  "base64 0.23.1",
  "chrono",
  "dirs",
@@ -5780,7 +5794,7 @@ dependencies = [
 
 [[package]]
 name = "ym-tauri"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "raw-window-handle",
@@ -5792,6 +5806,7 @@ dependencies = [
  "tauri-plugin-dialog",
  "tauri-plugin-opener",
  "tauri-plugin-single-instance",
+ "tauri-plugin-ym-ios",
  "tokio",
  "tracing",
  "tracing-subscriber",

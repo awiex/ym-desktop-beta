@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="wave"
+        android:enabled="true"
+        android:icon="@drawable/ic_shortcut_wave"
+        android:shortcutShortLabel="@string/shortcut_wave_short">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:data="ymbeta://shortcut/wave"
+            android:targetPackage="ru.awiex.yandexmusic.beta"
+            android:targetClass="ru.awiex.yandexmusic.beta.MainActivity" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="liked"
+        android:enabled="true"
+        android:icon="@drawable/ic_shortcut_liked"
+        android:shortcutShortLabel="@string/shortcut_liked_short">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:data="ymbeta://shortcut/liked"
+            android:targetPackage="ru.awiex.yandexmusic.beta"
+            android:targetClass="ru.awiex.yandexmusic.beta.MainActivity" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="search"
+        android:enabled="true"
+        android:icon="@drawable/ic_shortcut_search"
+        android:shortcutShortLabel="@string/shortcut_search_short">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:data="ymbeta://shortcut/search"
+            android:targetPackage="ru.awiex.yandexmusic.beta"
+            android:targetClass="ru.awiex.yandexmusic.beta.MainActivity" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="offline"
+        android:enabled="true"
+        android:icon="@drawable/ic_shortcut_offline"
+        android:shortcutShortLabel="@string/shortcut_offline_short">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:data="ymbeta://shortcut/offline"
+            android:targetPackage="ru.awiex.yandexmusic.beta"
+            android:targetClass="ru.awiex.yandexmusic.beta.MainActivity" />
+    </shortcut>
+</shortcuts>

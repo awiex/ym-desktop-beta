@@ -34,7 +34,7 @@ pub async fn show(app: &AppHandle, url: &str, oauth: bool) -> Result<Option<Stri
             OverlayRequest {
                 url,
                 oauth,
-                navigation_script: (!oauth).then_some(include_str!("unboxing-navigation.js")),
+                navigation_script: None,
             },
         )
         .await

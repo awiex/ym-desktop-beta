@@ -7,9 +7,9 @@ const WAVE_FIELD_VERTEX = [
 const WAVE_FIELD_FRAGMENT = [
   "precision highp float;",
   "uniform vec2 u_size;",
-  "uniform float u_offset_x;",
+  "uniform vec2 u_offset;",
   "uniform vec4 u_motion;",
-  "uniform vec2 u_detail;",
+  "uniform vec3 u_detail;",
   "uniform vec3 u_palette[4];",
   "uniform float u_wallpaper;",
   "",
@@ -25,13 +25,14 @@ const WAVE_FIELD_FRAGMENT = [
   "  float beat = u_motion.w;",
   "  float mid = u_detail.x;",
   "  float treble = u_detail.y;",
-  "  float aspect = u_size.x / u_size.y;",
+  "  float bounce = u_detail.z;",
+  "  float aspect = u_size.x / max(u_size.y, 1.0);",
   "  vec2 screen = gl_FragCoord.xy / u_size * 2.0 - 1.0;",
-  "  screen.x -= u_offset_x;",
-  "  float narrowScale = max(1.0, 1.32 / max(aspect, 0.5));",
+  "  screen -= u_offset;",
+  "  float narrowScale = aspect < 1.0 ? max(1.0, 0.96 / max(aspect, 0.42)) : max(1.0, 1.32 / aspect);",
   "  vec2 p = vec2(screen.x * min(aspect, 2.5), -screen.y) * narrowScale;",
   "",
-  "  float spread = 0.80 + 0.31 * energy + 0.16 * beat + 0.031 * sin(time * 0.80);",
+  "  float spread = 0.80 + 0.30 * energy + 0.045 * beat + 0.025 * bounce + 0.031 * sin(time * 0.80);",
   "  vec2 q = p / spread;",
   "  float twist = spin * 1.5;",
   "  float flow = 0.20 + mid * 0.16;",
@@ -60,10 +61,11 @@ const WAVE_FIELD_FRAGMENT = [
   "  float inside = smoothstep(0.30, 0.84, density);",
   "  vec3 base = vec3(0.041, 0.029, 0.049);",
   "  vec3 color = base;",
+  "  float kick = max(0.0, beat + 0.38 * max(0.0, bounce));",
   "  color += mix(u_palette[2], coreColor, 0.48) * lobe(p, vec2(0.19, 0.0), vec2(0.61, 0.90), 1.05)",
-  "    * (0.09 + 0.09 * energy);",
+  "    * (0.09 + 0.09 * energy + 0.06 * kick);",
   "  color += mix(edgeColor, coreColor, inside) * outer * (0.58 + 0.27 * energy);",
-  "  color += coreColor * inside * (0.13 + beat * 0.11);",
+  "  color += coreColor * inside * (0.13 + kick * 0.16);",
   "",
   "  float curl = sin(q.x * 3.3 - q.y * 3.7 + twist * 0.66);",
   "  float seamDistance = density - (0.41 + 0.095 * curl);",
@@ -73,21 +75,21 @@ const WAVE_FIELD_FRAGMENT = [
   "  float shimmer = 0.89 + treble * 0.11 * sin(18.0 * q.x + 7.0 * q.y + time * 4.4);",
   "  vec3 seamColor = mix(edgeColor, vec3(1.0, 0.94, 0.93), 0.18 + treble * 0.11);",
   "  color += edgeColor * softSeam * (0.09 + energy * 0.08);",
-  "  color += seamColor * seam * (0.12 + beat * 0.16) * seamGate * shimmer;",
+  "  color += seamColor * seam * (0.12 + kick * 0.22) * seamGate * shimmer;",
   "",
-  "  if (beat > 0.012) {",
+  "  if (kick > 0.012) {",
   "    float radius = length(p);",
   "    float angle = atan(p.y, p.x) + 0.12 * radius + twist * 0.24;",
   "    float rays = 0.68 * cos(angle * 5.0 + 0.76) + 0.32 * sin(angle * 8.0 - 1.25);",
   "    float rayMask = smoothstep(0.55, 0.96, rays) * smoothstep(0.26, 0.72, radius) * (1.0 - smoothstep(0.70, 2.25, radius));",
-  "    color += mix(coreColor, edgeColor, smoothstep(0.45, 0.88, rays)) * rayMask * beat * 0.36;",
+  "    color += mix(coreColor, edgeColor, smoothstep(0.45, 0.88, rays)) * rayMask * kick * 0.38;",
   "  }",
   "",
   "  float dither = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) - 0.5;",
   "  if (u_wallpaper > 0.5) {",
   "    vec3 glow = max(color - base, vec3(0.0));",
   "    float opacity = clamp(max(glow.r, max(glow.g, glow.b)) * 1.22, 0.0, 0.90);",
-  "    gl_FragColor = vec4(clamp(glow / max(opacity, 0.001), 0.0, 1.0), opacity);",
+  "    gl_FragColor = vec4(clamp(glow, 0.0, opacity), opacity);",
   "  } else {",
   "    gl_FragColor = vec4(clamp(color + dither / 255.0, 0.0, 1.0), 1.0);",
   "  }",
@@ -118,7 +120,7 @@ class WaveFieldRenderer {
     gl.vertexAttribPointer(position, 2, gl.FLOAT, false, 0, 0);
     this.uniforms = {
       size: gl.getUniformLocation(this.program, "u_size"),
-      offsetX: gl.getUniformLocation(this.program, "u_offset_x"),
+      offset: gl.getUniformLocation(this.program, "u_offset"),
       motion: gl.getUniformLocation(this.program, "u_motion"),
       detail: gl.getUniformLocation(this.program, "u_detail"),
       palette: gl.getUniformLocation(this.program, "u_palette[0]"),
@@ -142,9 +144,12 @@ class WaveFieldRenderer {
 
   paint(size, wave) {
     const { canvas, gl, uniforms } = this;
-    // Keep normal desktop windows at native pixel density; cap only very large surfaces.
+    const area = Math.max(1, size.width * size.height);
+    // Keep desktop crisp and cap Android WebView fragments for consistent 60 FPS.
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const scale = Math.min(dpr, Math.sqrt(1900000 / (size.width * size.height)));
+    const scale = wave.mobile
+      ? Math.max(0.5, Math.min(1, Math.sqrt(360000 / area)))
+      : Math.min(dpr, Math.sqrt(1900000 / area));
     const width = Math.max(1, Math.round(size.width * scale));
     const height = Math.max(1, Math.round(size.height * scale));
     if (canvas.width !== width || canvas.height !== height) {
@@ -156,9 +161,15 @@ class WaveFieldRenderer {
       this.palette[index] = wave.palette[Math.floor(index / 3)][index % 3] / 255;
     }
     gl.uniform2f(uniforms.size, gl.drawingBufferWidth, gl.drawingBufferHeight);
-    gl.uniform1f(uniforms.offsetX, wave.centerOffsetNorm || 0);
-    gl.uniform4f(uniforms.motion, wave.reduced ? 0 : wave.time, wave.reduced ? 0 : wave.spin, wave.open, wave.pulse);
-    gl.uniform2f(uniforms.detail, wave.mid, wave.treble);
+    gl.uniform2f(uniforms.offset, wave.centerOffsetNorm || 0, wave.centerOffsetY || 0);
+    gl.uniform4f(
+      uniforms.motion,
+      wave.reduced ? 0 : wave.time,
+      wave.reduced ? 0 : wave.spin,
+      wave.open,
+      wave.beat ?? wave.pulse ?? 0,
+    );
+    gl.uniform3f(uniforms.detail, wave.mid || 0, wave.treble || 0, wave.bounce || 0);
     gl.uniform3fv(uniforms.palette, this.palette);
     gl.uniform1f(uniforms.wallpaper, Number(wave.wallpaper));
     gl.drawArrays(gl.TRIANGLES, 0, 3);

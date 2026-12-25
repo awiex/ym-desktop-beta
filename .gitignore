@@ -5,8 +5,13 @@ node_modules/
 /src-tauri/gen/android/app/build/
 /src-tauri/gen/android/.gradle/
 /src-tauri/gen/android/.kotlin/
+/src-tauri/gen/apple/
 /src-tauri/gen/schemas/
+/crates/tauri-plugin-ym-ios/.tauri/
+/crates/tauri-plugin-ym-ios/ios/.build/
+Package.resolved
 *.apk
+*.ipa
 *.aab
 *.exe
 *.msi

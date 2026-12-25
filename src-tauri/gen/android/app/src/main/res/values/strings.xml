@@ -1,4 +1,8 @@
 <resources>
     <string name="app_name">"Яндекс Музыка Beta"</string>
     <string name="main_activity_title">"Яндекс Музыка Beta"</string>
+    <string name="shortcut_wave_short">"Моя волна"</string>
+    <string name="shortcut_liked_short">"Мне нравится"</string>
+    <string name="shortcut_search_short">"Поиск"</string>
+    <string name="shortcut_offline_short">"Скачанное"</string>
 </resources>
