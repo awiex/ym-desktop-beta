@@ -43,12 +43,18 @@ $cargoFiles = @(
 ) | Where-Object { Test-Path -LiteralPath $_ }
 
 foreach ($toml in $cargoFiles) {
+    $relToml = Rel $toml
+    $section = ""
     foreach ($entry in Get-NonCommentLines -FilePath $toml -CommentPrefix "#") {
-        if ($entry.Text -match '\b(rdev|device_query)\b') {
-            Add-Err ("{0}:{1}: forbidden keyboard hook dependency" -f (Rel $toml), $entry.Number)
+        if ($entry.Text -match '^\s*\[(.+)\]\s*$') {
+            $section = $Matches[1].Trim()
         }
-        if ($entry.Text -match '\brustls\b') {
-            Add-Err ("{0}:{1}: rustls is forbidden; keep native-tls" -f (Rel $toml), $entry.Number)
+        if ($entry.Text -match '\b(rdev|device_query)\b') {
+            Add-Err ("{0}:{1}: forbidden keyboard hook dependency" -f $relToml, $entry.Number)
+        }
+        $isAndroidReqwestRustls = ($relToml -eq "crates/ym-core/Cargo.toml") -and ($section -eq "target.'cfg(target_os = `"android`")'.dependencies")
+        if (($entry.Text -match '\brustls\b') -and -not $isAndroidReqwestRustls) {
+            Add-Err ("{0}:{1}: rustls is forbidden outside Android; keep native-tls" -f $relToml, $entry.Number)
         }
     }
 }

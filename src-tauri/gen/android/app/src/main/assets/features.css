@@ -44,40 +44,6 @@
   display: none !important;
 }
 
-/* --- Панель текста: смещение LRC и копирование --- */
-.shared-lyrics-tools {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  padding: 6px 0 2px;
-}
-
-.shared-lyrics-chip {
-  min-height: 30px;
-  padding: 0 10px;
-  border-radius: 999px;
-  border: 1px solid var(--border);
-  background: rgb(255 255 255 / 8%);
-  color: var(--text);
-  font: inherit;
-  font-size: 12px;
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.shared-lyrics-chip:hover {
-  background: rgb(255 255 255 / 16%);
-}
-
-.shared-lyrics-offset-val {
-  font-size: 12px;
-  color: var(--muted);
-  font-variant-numeric: tabular-nums;
-  min-width: 44px;
-  text-align: center;
-}
-
 /* --- Десктопная история поиска и фильтры результатов --- */
 .desktop-search-history {
   margin-top: 12px;

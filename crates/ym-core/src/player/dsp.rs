@@ -288,6 +288,10 @@ pub struct EqualizerSource<S> {
     comp_env: f32,
     comp_attack_alpha: f32,
     comp_release_alpha: f32,
+    crossfeed_lp_l: f32,
+    crossfeed_lp_r: f32,
+    crossfeed_alpha: f32,
+    pending_sample: Option<f32>,
     spectrum: SpectrumAnalysis,
 }
 
@@ -296,6 +300,7 @@ impl<S: Source> EqualizerSource<S> {
         let channels_count = (inner.channels().get() as usize).clamp(1, MAX_CHANNELS);
         let sample_rate_hz = inner.sample_rate().get() as f32;
         let interleaved_rate = (sample_rate_hz * channels_count as f32).max(8000.0);
+        let crossfeed_alpha = 1.0 - (-2.0 * PI * 700.0 / sample_rate_hz.max(8000.0)).exp();
 
         let mut instance = Self {
             inner,
@@ -317,6 +322,10 @@ impl<S: Source> EqualizerSource<S> {
             comp_env: 0.0,
             comp_attack_alpha: 1.0 - (-1.0 / (0.003 * interleaved_rate)).exp(),
             comp_release_alpha: 1.0 - (-1.0 / (0.150 * interleaved_rate)).exp(),
+            crossfeed_lp_l: 0.0,
+            crossfeed_lp_r: 0.0,
+            crossfeed_alpha,
+            pending_sample: None,
             spectrum: SpectrumAnalysis::new(sample_rate_hz, channels_count),
         };
         instance.sync_dsp();
@@ -352,6 +361,30 @@ impl<S: Source> EqualizerSource<S> {
         }
         self.channel_idx = 0;
         self.comp_env = 0.0;
+        self.crossfeed_lp_l = 0.0;
+        self.crossfeed_lp_r = 0.0;
+        self.pending_sample = None;
+    }
+
+    #[inline]
+    fn finish_sample(&mut self, mut sample: f32, ch: usize) -> f32 {
+        if self.config.normalize_volume {
+            self.rms_sq = self.rms_sq * 0.9996 + sample * sample * 0.0004;
+            let rms = self.rms_sq.sqrt().max(0.01);
+            let target_gain = (0.16 / rms).clamp(0.35, 1.8);
+            self.norm_gain = self.norm_gain * 0.9992 + target_gain * 0.0008;
+            sample *= self.norm_gain;
+        }
+
+        self.output_trim += (self.target_output_trim - self.output_trim) * 0.005;
+        let output = self.apply_limiter(sample * self.output_trim);
+        let meter_sample = if self.config.enabled {
+            output / self.preamp_gain.max(0.5)
+        } else {
+            output
+        };
+        self.spectrum.process(&self.dsp, meter_sample, ch);
+        output
     }
 
     /// Мягкий пост-компрессор / лимитер (threshold: -2 dBFS, knee: 6 dB, ratio: 12:1),
@@ -393,7 +426,9 @@ impl<S: Source> Iterator for EqualizerSource<S> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        let mut sample = self.inner.next()?;
+        if let Some(pending) = self.pending_sample.take() {
+            return Some(pending);
+        }
 
         if self.samples_until_poll == 0 {
             self.sync_dsp();
@@ -402,6 +437,67 @@ impl<S: Source> Iterator for EqualizerSource<S> {
             self.samples_until_poll -= 1;
         }
 
+        // Стерео-кадр целиком для точного Crossfeed, ширины сцены и баланса L/R.
+        if self.channels_count == 2 {
+            let mut left = self.inner.next()?;
+            let right_opt = self.inner.next();
+            let mut right = right_opt.unwrap_or(0.0);
+
+            // Pre-amp -6 dB (0.5x) перед фильтрами EQ при наличии подъёма полос.
+            let target_preamp = if self.has_eq_boost { 0.5 } else { 1.0 };
+            self.preamp_gain = self.preamp_gain * 0.995 + target_preamp * 0.005;
+
+            if self.config.enabled {
+                left *= self.preamp_gain;
+                right *= self.preamp_gain;
+                for band in 0..BAND_COUNT {
+                    left = self.states[band][0].process(left, &self.coeffs[band]);
+                    right = self.states[band][1].process(right, &self.coeffs[band]);
+                }
+            }
+
+            if self.config.crossfeed_enabled {
+                self.crossfeed_lp_l += self.crossfeed_alpha * (left - self.crossfeed_lp_l);
+                self.crossfeed_lp_r += self.crossfeed_alpha * (right - self.crossfeed_lp_r);
+                let next_l = left * 0.84 + self.crossfeed_lp_r * 0.28;
+                let next_r = right * 0.84 + self.crossfeed_lp_l * 0.28;
+                left = next_l;
+                right = next_r;
+            }
+
+            let width = if self.config.stereo_width.is_finite() {
+                self.config.stereo_width.clamp(0.0, 2.0)
+            } else {
+                1.0
+            };
+            if (width - 1.0).abs() > 0.01 {
+                let mid = 0.5 * (left + right);
+                let side = 0.5 * (left - right) * width;
+                left = mid + side;
+                right = mid - side;
+            }
+
+            let bal = if self.config.balance.is_finite() {
+                self.config.balance.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            if bal.abs() > 0.01 {
+                let gain_l = if bal > 0.0 { 1.0 - bal } else { 1.0 };
+                let gain_r = if bal < 0.0 { 1.0 + bal } else { 1.0 };
+                left *= gain_l;
+                right *= gain_r;
+            }
+
+            let out_l = self.finish_sample(left, 0);
+            if right_opt.is_some() {
+                let out_r = self.finish_sample(right, 1);
+                self.pending_sample = Some(out_r);
+            }
+            return Some(out_l);
+        }
+
+        let mut sample = self.inner.next()?;
         let ch = self.channel_idx;
         self.channel_idx = (ch + 1) % self.channels_count;
 
@@ -416,23 +512,7 @@ impl<S: Source> Iterator for EqualizerSource<S> {
             }
         }
 
-        if self.config.normalize_volume {
-            self.rms_sq = self.rms_sq * 0.9996 + sample * sample * 0.0004;
-            let rms = self.rms_sq.sqrt().max(0.01);
-            let target_gain = (0.16 / rms).clamp(0.35, 1.8);
-            self.norm_gain = self.norm_gain * 0.9992 + target_gain * 0.0008;
-            sample *= self.norm_gain;
-        }
-
-        self.output_trim += (self.target_output_trim - self.output_trim) * 0.005;
-        let output = self.apply_limiter(sample * self.output_trim);
-        let meter_sample = if self.config.enabled {
-            output / self.preamp_gain.max(0.5)
-        } else {
-            output
-        };
-        self.spectrum.process(&self.dsp, meter_sample, ch);
-        Some(output)
+        Some(self.finish_sample(sample, ch))
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -554,5 +634,68 @@ mod tests {
         let samples: Vec<f32> = eq.by_ref().collect();
         assert!(!samples.is_empty());
         assert!(samples.iter().all(|s| s.is_finite() && s.abs() <= 0.995));
+    }
+
+    #[test]
+    fn balance_and_stereo_width_process_stereo_frames_accurately() {
+        struct StereoTestSource {
+            rem: usize,
+            idx: usize,
+        }
+        impl Iterator for StereoTestSource {
+            type Item = f32;
+            fn next(&mut self) -> Option<f32> {
+                if self.rem == 0 {
+                    return None;
+                }
+                self.rem -= 1;
+                let cur = self.idx;
+                self.idx += 1;
+                Some(if cur % 2 == 0 { 0.4 } else { -0.2 })
+            }
+        }
+        impl Source for StereoTestSource {
+            fn current_span_len(&self) -> Option<usize> {
+                Some(self.rem)
+            }
+            fn channels(&self) -> ChannelCount {
+                std::num::NonZero::new(2).unwrap()
+            }
+            fn sample_rate(&self) -> SampleRate {
+                std::num::NonZero::new(48_000).unwrap()
+            }
+            fn total_duration(&self) -> Option<Duration> {
+                None
+            }
+        }
+
+        let mono_cfg = EqualizerConfig {
+            enabled: false,
+            stereo_width: 0.0,
+            ..Default::default()
+        };
+        let mono_out: Vec<f32> =
+            EqualizerSource::new(StereoTestSource { rem: 20, idx: 0 }, SharedDsp::new(mono_cfg))
+                .collect();
+        assert_eq!(mono_out.len(), 20);
+        for pair in mono_out.chunks_exact(2) {
+            assert!((pair[0] - pair[1]).abs() < 1e-4, "width=0 must collapse L/R");
+            assert!((pair[0] - 0.1).abs() < 1e-3);
+        }
+
+        let right_only_cfg = EqualizerConfig {
+            enabled: false,
+            balance: 1.0,
+            ..Default::default()
+        };
+        let bal_out: Vec<f32> = EqualizerSource::new(
+            StereoTestSource { rem: 20, idx: 0 },
+            SharedDsp::new(right_only_cfg),
+        )
+        .collect();
+        for pair in bal_out.chunks_exact(2) {
+            assert!(pair[0].abs() < 1e-5, "balance=+1 must mute left channel");
+            assert!((pair[1] + 0.2).abs() < 1e-3);
+        }
     }
 }

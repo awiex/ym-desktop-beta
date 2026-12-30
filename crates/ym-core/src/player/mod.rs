@@ -1,6 +1,7 @@
 pub mod dsp;
 pub(crate) mod flac;
 pub mod queue;
+mod stretch;
 
 use std::io::Cursor;
 use std::sync::Arc;
@@ -22,6 +23,7 @@ use crate::error::PlayerError;
 use dsp::{EqualizerSource, SharedDsp};
 pub use flac::FlacBuffer;
 use flac::{FlacProgress, FlacSource};
+use stretch::{SharedSpeed, StretchProgress, TimeStretchSource};
 
 /// Список доступных устройств вывода звука.
 #[derive(Debug, Clone, Default, serde::Serialize)]
@@ -193,6 +195,9 @@ pub enum AudioCommand {
     ClearPreload,
     FadeOutStop(Duration),
     SetCrossfade(Duration),
+    SetSpeed(f32),
+    SetPitch(f32),
+    SetSkipSilence(bool),
     Play,
     Pause,
     Seek(Duration),
@@ -250,6 +255,7 @@ impl AudioHandle {
     pub fn spawn(
         initial_eq: EqualizerConfig,
         initial_volume: f32,
+        initial_speed: f32,
         preferred_device: Option<String>,
     ) -> Result<(Self, mpsc::Receiver<PlayerEvent>), PlayerError> {
         let (cmd_tx, cmd_rx) = std_mpsc::channel::<AudioCommand>();
@@ -261,7 +267,14 @@ impl AudioHandle {
         thread::Builder::new()
             .name("ym-audio-thread".to_owned())
             .spawn(move || {
-                AudioLoop::new(dsp_thread, initial_volume, preferred_device, evt_tx).run(cmd_rx)
+                AudioLoop::new(
+                    dsp_thread,
+                    initial_volume,
+                    initial_speed,
+                    preferred_device,
+                    evt_tx,
+                )
+                .run(cmd_rx)
             })
             .map_err(|e| PlayerError::DeviceInit(e.to_string()))?;
         Ok((Self { cmd_tx, dsp }, evt_rx))
@@ -293,6 +306,7 @@ struct AudioOutput {
     failed: Arc<AtomicBool>,
     player: Option<Player>,
     flac_progress: Option<Arc<FlacProgress>>,
+    stretch_progress: Option<Arc<StretchProgress>>,
 }
 
 impl AudioOutput {
@@ -326,22 +340,29 @@ impl AudioOutput {
             failed,
             player: None,
             flac_progress: None,
+            stretch_progress: None,
         })
     }
 
-    fn set_player(&mut self, player: Option<(Player, Option<Arc<FlacProgress>>)>) {
+    fn set_player(
+        &mut self,
+        player: Option<(Player, Option<Arc<FlacProgress>>, Arc<StretchProgress>)>,
+    ) {
         if let Some(old) = self.player.take() {
             old.stop();
         }
         self.flac_progress = None;
-        if let Some((player, progress)) = player {
+        self.stretch_progress = None;
+        if let Some((player, progress, stretch_progress)) = player {
             self.player = Some(player);
             self.flac_progress = progress;
+            self.stretch_progress = Some(stretch_progress);
         }
     }
 
     fn take_player(&mut self) -> Option<Player> {
         self.flac_progress = None;
+        self.stretch_progress = None;
         self.player.take()
     }
 }
@@ -358,7 +379,7 @@ struct Playback {
 
 struct PreparedTrack {
     playback: Playback,
-    player: Option<Player>,
+    player: Option<(Player, Arc<StretchProgress>)>,
 }
 
 struct FadingOut {
@@ -384,8 +405,9 @@ impl Playback {
         mixer: &Mixer,
         dsp: &Arc<SharedDsp>,
         volume: f32,
+        speed: &SharedSpeed,
         position: Duration,
-    ) -> Result<(Player, Option<Arc<FlacProgress>>), StartError> {
+    ) -> Result<(Player, Option<Arc<FlacProgress>>, Arc<StretchProgress>), StartError> {
         let player = Player::connect_new(mixer);
         if self.paused {
             player.pause();
@@ -403,16 +425,18 @@ impl Playback {
             if !position.is_zero() {
                 source.try_seek(position).map_err(StartError::Seek)?;
             }
-            player.append(EqualizerSource::new(source, dsp.clone()));
-            Ok((player, None))
+            let (stretched, stretch_progress) = TimeStretchSource::new(source, speed.clone());
+            player.append(EqualizerSource::new(stretched, dsp.clone()));
+            Ok((player, None, stretch_progress))
         } else if let AudioData::Buffered(buffer) = &self.data {
             let (source, progress) =
                 FlacSource::open(buffer.clone(), position).map_err(StartError::Buffer)?;
             if let Some(total) = source.total_duration() {
                 self.duration = Some(total);
             }
-            player.append(EqualizerSource::new(source, dsp.clone()));
-            Ok((player, Some(progress)))
+            let (stretched, stretch_progress) = TimeStretchSource::new(source, speed.clone());
+            player.append(EqualizerSource::new(stretched, dsp.clone()));
+            Ok((player, Some(progress), stretch_progress))
         } else {
             unreachable!("complete audio has bytes")
         }
@@ -438,6 +462,7 @@ struct AudioLoop {
     crossfade: Duration,
     dsp: Arc<SharedDsp>,
     volume: f32,
+    speed: SharedSpeed,
     preferred_device: Option<String>,
     force_device_reopen: bool,
     events: mpsc::Sender<PlayerEvent>,
@@ -450,6 +475,7 @@ impl AudioLoop {
     fn new(
         dsp: Arc<SharedDsp>,
         volume: f32,
+        speed: f32,
         preferred_device: Option<String>,
         events: mpsc::Sender<PlayerEvent>,
     ) -> Self {
@@ -462,6 +488,7 @@ impl AudioLoop {
             crossfade: Duration::from_secs(crate::settings::DEFAULT_CROSSFADE_SECS as u64),
             dsp,
             volume: volume.clamp(0.0, 2.0),
+            speed: SharedSpeed::new(speed),
             preferred_device: preferred_device
                 .map(|name| name.trim().to_owned())
                 .filter(|name| !name.is_empty()),
@@ -657,16 +684,18 @@ impl AudioLoop {
 
     fn position(&self) -> Option<(u64, Duration)> {
         let track = self.playback.as_ref()?;
-        let elapsed =
-            self.output
-                .as_ref()
-                .map_or(Duration::ZERO, |output| match &output.flac_progress {
-                    Some(progress) => progress.elapsed(),
-                    None => output
-                        .player
-                        .as_ref()
-                        .map_or(Duration::ZERO, Player::get_pos),
-                });
+        let elapsed = self.output.as_ref().map_or(Duration::ZERO, |output| {
+            if let Some(progress) = &output.stretch_progress {
+                progress.elapsed()
+            } else if let Some(progress) = &output.flac_progress {
+                progress.elapsed()
+            } else {
+                output
+                    .player
+                    .as_ref()
+                    .map_or(Duration::ZERO, Player::get_pos)
+            }
+        });
         Some((track.id, track.offset + elapsed))
     }
 
@@ -770,12 +799,13 @@ impl AudioLoop {
             output.sink.mixer(),
             &self.dsp,
             0.0,
+            &self.speed,
             Duration::ZERO,
         ) {
-            Ok((player, _)) => {
+            Ok((player, _, stretch_progress)) => {
                 player.pause();
                 player.set_volume(0.0);
-                prep.player = Some(player);
+                prep.player = Some((player, stretch_progress));
             }
             Err(error) => {
                 warn!(
@@ -793,14 +823,14 @@ impl AudioLoop {
             return;
         };
         let mut start =
-            track.make_player(output.sink.mixer(), &self.dsp, active_vol, track.offset);
+            track.make_player(output.sink.mixer(), &self.dsp, active_vol, &self.speed, track.offset);
         if let Err(StartError::Seek(error)) = start {
             let _ = self.events.blocking_send(PlayerEvent::SeekFailed {
                 playback_id: track.id,
                 message: format!("не удалось восстановить позицию трека: {error}"),
             });
             track.offset = Duration::ZERO;
-            start = track.make_player(output.sink.mixer(), &self.dsp, active_vol, track.offset);
+            start = track.make_player(output.sink.mixer(), &self.dsp, active_vol, &self.speed, track.offset);
         }
         match start {
             Ok(player) => {
@@ -925,12 +955,14 @@ impl AudioLoop {
         prep.playback.loaded = true;
         let new_id = prep.playback.id;
         self.playback = Some(prep.playback);
-        if let Some(next_player) = prep.player.take()
+        if let Some((next_player, stretch_progress)) = prep.player.take()
             && let Some(output) = self.output.as_mut()
         {
             next_player.set_volume(0.0);
             next_player.play();
             output.player = Some(next_player);
+            output.stretch_progress = Some(stretch_progress);
+            output.flac_progress = None;
             self.fade_in = Some(FadeInState {
                 elapsed: Duration::ZERO,
                 duration: cf_duration,
@@ -963,12 +995,12 @@ impl AudioLoop {
         prep.playback.loaded = true;
         let new_id = prep.playback.id;
         self.playback = Some(prep.playback);
-        if let Some(next_player) = prep.player.take()
+        if let Some((next_player, stretch_progress)) = prep.player.take()
             && let Some(output) = self.output.as_mut()
         {
             next_player.set_volume(self.volume);
             next_player.play();
-            output.set_player(Some((next_player, None)));
+            output.set_player(Some((next_player, None, stretch_progress)));
         } else {
             self.attach_track();
             if self.playback.is_none() {
@@ -997,12 +1029,14 @@ impl AudioLoop {
         prep.playback.loaded = true;
         let new_id = prep.playback.id;
         self.playback = Some(prep.playback);
-        if let Some(next_player) = prep.player.take()
+        if let Some((next_player, stretch_progress)) = prep.player.take()
             && let Some(output) = self.output.as_mut()
         {
             next_player.set_volume(self.volume);
             next_player.play();
             output.player = Some(next_player);
+            output.stretch_progress = Some(stretch_progress);
+            output.flac_progress = None;
             let _ = self.events.blocking_send(PlayerEvent::Loaded {
                 playback_id: new_id,
                 is_paused: false,
@@ -1086,6 +1120,15 @@ impl AudioLoop {
             AudioCommand::SetCrossfade(duration) => {
                 self.crossfade = duration;
             }
+            AudioCommand::SetSpeed(speed) => {
+                self.speed.set(speed);
+            }
+            AudioCommand::SetPitch(semitones) => {
+                self.speed.set_pitch(semitones);
+            }
+            AudioCommand::SetSkipSilence(enabled) => {
+                self.speed.set_skip_silence(enabled);
+            }
             AudioCommand::Play | AudioCommand::Pause => {
                 let paused = matches!(command, AudioCommand::Pause);
                 if let Some(track) = self.playback.as_mut() {
@@ -1120,7 +1163,13 @@ impl AudioLoop {
                 }
                 self.fade_in = None;
                 if let Some(output) = self.output.as_mut() {
-                    match track.make_player(output.sink.mixer(), &self.dsp, self.volume, position) {
+                    match track.make_player(
+                        output.sink.mixer(),
+                        &self.dsp,
+                        self.volume,
+                        &self.speed,
+                        position,
+                    ) {
                         Ok(player) => output.set_player(Some(player)),
                         Err(error) => {
                             let _ = self.events.blocking_send(PlayerEvent::SeekFailed {
@@ -1206,7 +1255,9 @@ mod tests {
             rodio::ChannelCount::MIN,
             rodio::SampleRate::new(44_100).unwrap(),
         );
-        let (player, _) = track.make_player(&mixer, &dsp, 0.3, start).unwrap();
+        let (player, _, _) = track
+            .make_player(&mixer, &dsp, 0.3, &SharedSpeed::new(1.0), start)
+            .unwrap();
         assert!(player.is_paused());
         assert_eq!(player.volume(), 0.3);
         assert!(track.duration.is_some());
@@ -1231,7 +1282,7 @@ mod tests {
     #[test]
     fn playback_accepts_controls_when_the_output_is_disconnected() {
         let (sender, _receiver) = mpsc::channel(4);
-        let mut audio = AudioLoop::new(SharedDsp::new(EqualizerConfig::default()), 0.5, None, sender);
+        let mut audio = AudioLoop::new(SharedDsp::new(EqualizerConfig::default()), 0.5, 1.0, None, sender);
         audio.load_track(
             3,
             "track".into(),
@@ -1261,7 +1312,7 @@ mod tests {
             rodio::SampleRate::new(44_100).unwrap(),
         );
         let (sender, receiver) = mpsc::channel(16);
-        let mut audio = AudioLoop::new(dsp.clone(), 0.6, None, sender);
+        let mut audio = AudioLoop::new(dsp.clone(), 0.6, 1.0, None, sender);
 
         let mut p1 = Playback {
             id: 1,
@@ -1272,8 +1323,9 @@ mod tests {
             loaded: true,
             duration: Some(Duration::from_secs(10)),
         };
-        let (player1, _) = p1
-            .make_player(&mixer, &dsp, 0.6, Duration::ZERO)
+        let speed = SharedSpeed::new(1.0);
+        let (player1, _, _) = p1
+            .make_player(&mixer, &dsp, 0.6, &speed, Duration::ZERO)
             .unwrap();
         let mut p2 = Playback {
             id: 2,
@@ -1284,14 +1336,14 @@ mod tests {
             loaded: true,
             duration: Some(Duration::from_secs(10)),
         };
-        let (player2, _) = p2
-            .make_player(&mixer, &dsp, 0.0, Duration::ZERO)
+        let (player2, _, sp2) = p2
+            .make_player(&mixer, &dsp, 0.0, &speed, Duration::ZERO)
             .unwrap();
 
         audio.playback = Some(p1);
         audio.prepared = Some(PreparedTrack {
             playback: p2,
-            player: Some(player2),
+            player: Some((player2, sp2)),
         });
         audio.handle(AudioCommand::SetCrossfade(Duration::from_secs(4)));
         audio.fade_in = Some(FadeInState {

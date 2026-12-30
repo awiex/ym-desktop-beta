@@ -693,6 +693,8 @@
   ];
 
   let settingsIndexEl = null;
+  let eqOpenedFromMobileSettings = false;
+  let savedProfileReopenForEq = false;
 
   function tagMobileSettingsGroups() {
     const iface = document.getElementById("settings-interface");
@@ -751,7 +753,10 @@
       btn.append(iconWrap, copy, chevron);
       btn.onclick = () => {
         if (item.id === "sound") {
-          bridge.openSoundSettings(btn);
+          eqOpenedFromMobileSettings = true;
+          savedProfileReopenForEq = settingsOpenedFromProfile;
+          if (el.settingsModal?.open) el.settingsModal.close();
+          bridge.openSoundSettings(null);
           return;
         }
         setMobileSettingsPage(item.id);
@@ -807,6 +812,18 @@
     settingsOpenedFromProfile = false;
     el.settingsModal.close();
     if (reopenProfile) bridge.openProfilePopover(false);
+    return true;
+  };
+  hooks.afterCloseSoundSettings = () => {
+    if (!eqOpenedFromMobileSettings) return false;
+    eqOpenedFromMobileSettings = false;
+    const restoreProfile = savedProfileReopenForEq;
+    savedProfileReopenForEq = false;
+    if (el.settingsModal && !el.settingsModal.open) {
+      el.settingsModal.showModal();
+      settingsOpenedFromProfile = restoreProfile;
+      setMobileSettingsPage("index");
+    }
     return true;
   };
   el.settingsModal?.addEventListener("close", () => {
@@ -1160,6 +1177,7 @@
   const SEARCH_HISTORY_KEY = "ym_mobile_search_history_v1";
   const MAX_SEARCH_HISTORY = 10;
   let activeSearchFilter = "all";
+  let lastMobileSearchQuery = "";
 
   function readSearchHistory() {
     try {
@@ -1281,10 +1299,16 @@
     el.searchPanel?.querySelectorAll(".mobile-search-chip").forEach((chip) => {
       chip.setAttribute("aria-pressed", String(chip.dataset.filter === activeSearchFilter));
     });
+    bridge.syncVirtualTrackListsIn?.(el.searchPanel);
   }
 
   hooks.afterSearchResults = (results) => {
     if (!el.searchPanel || !results) return;
+    const currentQuery = (state.lastSearchQuery || "").trim().toLocaleLowerCase();
+    if (currentQuery !== lastMobileSearchQuery) {
+      activeSearchFilter = "all";
+      lastMobileSearchQuery = currentQuery;
+    }
     const sectionMap = {
       "Треки": "tracks",
       "Альбомы": "albums",

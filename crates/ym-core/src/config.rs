@@ -89,7 +89,32 @@ impl AudioQuality {
     }
 }
 
-/// Параметры 10-полосного эквалайзера и нормализации громкости.
+fn default_stereo_width() -> f32 {
+    1.0
+}
+
+/// Встроенные профили 10-полосного эквалайзера.
+pub const BUILTIN_EQ_PRESETS: &[(&str, [f32; 10])] = &[
+    ("По умолчанию", [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+    ("Большой зал", [4.5, 3.5, 2.0, 0.0, -1.5, -1.5, 0.0, 2.5, 4.0, 4.5]),
+    ("Клуб", [5.0, 4.0, 2.0, 0.0, 2.0, 3.0, 2.0, 1.0, 1.0, 2.0]),
+    ("Рок", [5.0, 4.0, 2.0, -1.0, -2.0, 0.0, 2.0, 4.0, 5.0, 5.0]),
+    ("Поп", [-1.0, 2.0, 4.0, 4.0, 2.0, 0.0, -1.0, 1.0, 2.0, 2.0]),
+    ("Техно", [6.0, 5.0, 1.0, -2.0, -1.0, 1.0, 3.0, 4.0, 4.0, 5.0]),
+    ("Классика", [4.0, 3.0, 2.0, 1.0, -1.0, -1.0, 0.0, 2.0, 3.0, 4.0]),
+    ("Вокал", [-2.0, -2.0, -1.0, 2.0, 4.0, 5.0, 4.0, 2.0, 0.0, -1.0]),
+    ("Бас", [8.0, 7.0, 5.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+];
+
+pub fn find_builtin_eq_preset(name: &str) -> Option<[f32; 10]> {
+    let normalized = if name == "Усиление басов" { "Бас" } else { name };
+    BUILTIN_EQ_PRESETS
+        .iter()
+        .find(|(preset_name, _)| *preset_name == normalized)
+        .map(|(_, bands)| *bands)
+}
+
+/// Параметры 10-полосного эквалайзера, панорамы, сцены и нормализации громкости.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct EqualizerConfig {
@@ -100,6 +125,13 @@ pub struct EqualizerConfig {
     pub preset_name: String,
     /// Усиление в дБ (`-12.0 ..= 12.0`) для полос 60Hz..16kHz.
     pub bands_db: [f32; 10],
+    /// Стерео-баланс каналов (`-1.0` левый .. `0.0` центр .. `1.0` правый).
+    pub balance: f32,
+    /// Ширина стереобазы (`0.0` моно .. `1.0` оригинал .. `2.0` широко).
+    #[serde(default = "default_stereo_width")]
+    pub stereo_width: f32,
+    /// Мягкий наушниковый crossfeed для снижения утомляемости при жёстком стерео.
+    pub crossfeed_enabled: bool,
 }
 
 impl Default for EqualizerConfig {
@@ -110,6 +142,9 @@ impl Default for EqualizerConfig {
             preamp_db: 0.0,
             preset_name: "По умолчанию".to_owned(),
             bands_db: [0.0; 10],
+            balance: 0.0,
+            stereo_width: 1.0,
+            crossfeed_enabled: false,
         }
     }
 }

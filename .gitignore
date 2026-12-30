@@ -36,5 +36,6 @@ local.properties
 key.properties
 keystore.properties
 
-# Local handoff notes
+# Local handoff notes and agent workspace config
 /HANDOFF_HYDROGEN.md
+.agent/

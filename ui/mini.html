@@ -22,14 +22,36 @@
           <div id="mini-artist" class="mini-artist">Откройте Яндекс Музыку</div>
           <div id="mini-lyric" class="mini-lyric" aria-live="polite"></div>
         </div>
-        <button id="mini-open-main" class="mini-icon-btn" type="button" title="Открыть главное окно" aria-label="Открыть главное окно">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M14 5h5v5M10 14 19 5M19 14v5H5V5h5" />
-          </svg>
-        </button>
+        <div class="mini-top-actions">
+          <button id="mini-pin-top" class="mini-icon-btn" type="button" title="Поверх всех окон" aria-label="Поверх всех окон" aria-pressed="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 17v5M9 3h6l-1 7 3 3v2H7v-2l3-3-1-7z" />
+            </svg>
+          </button>
+          <button id="mini-toggle-queue" class="mini-icon-btn" type="button" title="Ближайшие треки в очереди" aria-label="Очередь мини-плеера" aria-pressed="false" aria-expanded="false">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+              <path d="M4 6h16M4 11h16M4 16h10m4 0 3 2-3 2z" />
+            </svg>
+          </button>
+          <button id="mini-toggle-compact" class="mini-icon-btn" type="button" title="Компактный режим (полоска)" aria-label="Переключить компактный режим" aria-pressed="false">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4 14h16M4 10h16M9 4l3 3 3-3M9 20l3-3 3 3" />
+            </svg>
+          </button>
+          <button id="mini-open-main" class="mini-icon-btn" type="button" title="Открыть главное окно" aria-label="Открыть главное окно">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M14 5h5v5M10 14 19 5M19 14v5H5V5h5" />
+            </svg>
+          </button>
+          <button id="mini-close" class="mini-icon-btn" type="button" title="Закрыть мини-плеер (Esc)" aria-label="Закрыть мини-плеер">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M18 6 6 18M6 6l12 12" />
+            </svg>
+          </button>
+        </div>
       </div>
-      <div class="mini-progress" aria-hidden="true">
-        <span id="mini-progress-fill"></span>
+      <div id="mini-progress" class="mini-progress disabled" role="slider" aria-label="Перемотка трека" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" tabindex="0">
+        <span class="mini-progress-track"><span id="mini-progress-fill"></span></span>
       </div>
       <div class="mini-controls" role="group" aria-label="Управление воспроизведением">
         <span id="mini-time" class="mini-time">0:00 / 0:00</span>
@@ -51,6 +73,7 @@
           </button>
         </div>
       </div>
+      <section id="mini-queue-drawer" class="mini-queue-drawer hidden" aria-label="Следующие треки очереди"></section>
     </main>
     <script src="mini.js"></script>
   </body>

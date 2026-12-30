@@ -42,6 +42,7 @@ pub async fn show(app: &AppHandle, url: &str, oauth: bool) -> Result<Option<Stri
     Ok(result.callback)
 }
 
+#[allow(dead_code)]
 pub async fn close(app: &AppHandle) -> Result<(), String> {
     let _: serde_json::Value = app
         .state::<PluginHandle<Wry>>()

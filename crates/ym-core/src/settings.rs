@@ -187,6 +187,27 @@ impl Default for DiscordPreferences {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ScrobblerSettings {
+    pub listenbrainz_enabled: bool,
+    pub listenbrainz_token: String,
+    pub lastfm_enabled: bool,
+    pub lastfm_api_key: String,
+    pub lastfm_api_secret: String,
+    pub lastfm_session_key: String,
+    pub lastfm_username: String,
+}
+
+impl ScrobblerSettings {
+    pub fn lastfm_ready(&self) -> bool {
+        self.lastfm_enabled
+            && !self.lastfm_api_key.trim().is_empty()
+            && !self.lastfm_api_secret.trim().is_empty()
+            && !self.lastfm_session_key.trim().is_empty()
+    }
+}
+
 /// Пользовательские настройки приложения, сохраняемые на диск в JSON.
 pub const CROSSFADE_CHOICES_SECS: [u8; 4] = [0, 3, 4, 5];
 pub const DEFAULT_CROSSFADE_SECS: u8 = 4;
@@ -203,6 +224,57 @@ pub fn normalize_crossfade_secs(secs: u8) -> u8 {
     }
 }
 
+pub const DEFAULT_PLAYBACK_SPEED: f32 = 1.0;
+
+fn default_playback_speed() -> f32 {
+    DEFAULT_PLAYBACK_SPEED
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_lg_strength() -> u8 {
+    65
+}
+
+fn default_lg_opacity() -> u8 {
+    52
+}
+
+pub fn normalize_playback_speed(speed: f32) -> f32 {
+    if !speed.is_finite() {
+        return DEFAULT_PLAYBACK_SPEED;
+    }
+    let clamped = speed.clamp(0.5, 2.0);
+    (clamped * 20.0).round() / 20.0
+}
+
+pub fn normalize_pitch_semitones(semitones: f32) -> f32 {
+    if !semitones.is_finite() {
+        return 0.0;
+    }
+    let clamped = semitones.clamp(-12.0, 12.0);
+    (clamped * 2.0).round() / 2.0
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CustomEqPreset {
+    pub name: String,
+    pub preamp_db: f32,
+    pub bands_db: [f32; 10],
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct TrackBookmark {
+    pub id: String,
+    pub track_id: String,
+    pub position_ms: u64,
+    pub label: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AppSettings {
@@ -217,9 +289,29 @@ pub struct AppSettings {
     pub audio_cache_limit_mb: u32,
     #[serde(default = "default_crossfade_secs")]
     pub crossfade_secs: u8,
+    #[serde(default = "default_playback_speed")]
+    pub playback_speed: f32,
+    pub pitch_semitones: f32,
+    pub skip_silence: bool,
     pub volume: f32,
     pub equalizer: EqualizerConfig,
+    pub custom_eq_presets: Vec<CustomEqPreset>,
+    pub device_eq_presets: std::collections::HashMap<String, String>,
+    pub bookmarks: Vec<TrackBookmark>,
+    pub search_history: Vec<String>,
     pub audio_output_device: Option<String>,
+    pub mini_window_position: Option<(i32, i32)>,
+    pub mini_on_tray_minimize: bool,
+    pub mini_compact: bool,
+    #[serde(default = "default_true")]
+    pub mini_always_on_top: bool,
+    #[serde(default = "default_true")]
+    pub liquid_glass: bool,
+    #[serde(default = "default_lg_strength")]
+    pub liquid_glass_strength: u8,
+    #[serde(default = "default_lg_opacity")]
+    pub liquid_glass_opacity: u8,
+    pub scrobbler: ScrobblerSettings,
 }
 
 impl Default for AppSettings {
@@ -234,9 +326,24 @@ impl Default for AppSettings {
             offline_directory: None,
             audio_cache_limit_mb: DEFAULT_CACHE_LIMIT_MB,
             crossfade_secs: DEFAULT_CROSSFADE_SECS,
+            playback_speed: DEFAULT_PLAYBACK_SPEED,
+            pitch_semitones: 0.0,
+            skip_silence: false,
             volume: 0.35,
             equalizer: EqualizerConfig::default(),
+            custom_eq_presets: Vec::new(),
+            device_eq_presets: std::collections::HashMap::new(),
+            bookmarks: Vec::new(),
+            search_history: Vec::new(),
             audio_output_device: None,
+            mini_window_position: None,
+            mini_on_tray_minimize: false,
+            mini_compact: false,
+            mini_always_on_top: true,
+            liquid_glass: true,
+            liquid_glass_strength: 65,
+            liquid_glass_opacity: 52,
+            scrobbler: ScrobblerSettings::default(),
         }
     }
 }
@@ -265,8 +372,20 @@ impl AppSettings {
         Self::file_path().map(|path| path.with_file_name("audio_cache"))
     }
 
+    pub(crate) fn lyrics_cache_dir() -> Option<PathBuf> {
+        Self::file_path().map(|path| path.with_file_name("lyrics_cache"))
+    }
+
     pub fn default_offline_dir() -> Option<PathBuf> {
         Self::file_path().map(|path| path.with_file_name("offline_tracks"))
+    }
+
+    pub(crate) fn local_files_path() -> Option<PathBuf> {
+        Self::file_path().map(|path| path.with_file_name("local_files.json"))
+    }
+
+    pub fn local_covers_dir() -> Option<PathBuf> {
+        Self::file_path().map(|path| path.with_file_name("local_covers"))
     }
 
     pub fn offline_dir(&self) -> Option<PathBuf> {
@@ -320,6 +439,10 @@ impl AppSettings {
             settings.audio_cache_limit_mb = DEFAULT_CACHE_LIMIT_MB;
         }
         settings.crossfade_secs = normalize_crossfade_secs(settings.crossfade_secs);
+        settings.playback_speed = normalize_playback_speed(settings.playback_speed);
+        settings.pitch_semitones = normalize_pitch_semitones(settings.pitch_semitones);
+        settings.liquid_glass_strength = settings.liquid_glass_strength.min(100);
+        settings.liquid_glass_opacity = settings.liquid_glass_opacity.clamp(20, 90);
         settings
     }
 

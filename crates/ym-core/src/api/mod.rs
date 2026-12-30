@@ -2,6 +2,7 @@ pub mod landing;
 pub mod models;
 pub mod pins;
 
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -16,7 +17,7 @@ use reqwest::{Client, Method, RequestBuilder, StatusCode};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tracing::debug;
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::config::{
@@ -34,6 +35,9 @@ use models::{
 };
 
 type HmacSha256 = Hmac<Sha256>;
+
+pub(crate) const LYRICS_PLUS_REQUIRED_ERR: &str =
+    "для просмотра текста песни нужна подписка Яндекс Плюс";
 
 /// Асинхронный клиент неофициального API Яндекс Музыки.
 /// Использует `native-tls` (SChannel на Windows), таймаут 15с и безопасный парсинг через `serde_json::Value`.
@@ -64,7 +68,7 @@ impl YandexMusicClient {
 
         let builder = Client::builder();
         #[cfg(target_os = "android")]
-        let builder = builder.tls_certs_merge(android_system_certs().iter().cloned());
+        let builder = configure_android_tls(builder);
         let http = builder
             .user_agent(API_USER_AGENT)
             .connect_timeout(Duration::from_secs(10))
@@ -210,13 +214,360 @@ impl YandexMusicClient {
             .collect()
     }
 
-    /// Возвращает исполнителей из раздела «Любимые исполнители» (`/users/{uid}/likes/artists`).
+    /// Возвращает исполнителей из раздела «Любимые исполнители» (`/users/{uid}/likes/artists` с гидрацией и `/collection/sync` fallback).
     pub async fn get_liked_artists(&self, uid: u64) -> Result<Vec<SearchArtist>, ApiError> {
         let path = format!("/users/{uid}/likes/artists");
-        let value = self
-            .send_raw_value(self.authed_request(Method::GET, &path))
-            .await?;
-        Ok(parse_liked_artists_value(value))
+        let attempts = [
+            self.authed_request(Method::GET, &path)
+                .query(&[("rich", "true")]),
+            self.authed_request(Method::GET, &path),
+            self.landing_request(Method::GET, &path)
+                .query(&[("with-timestamps", "true")]),
+        ];
+
+        let mut slots = Vec::new();
+        let mut missing_ids = Vec::new();
+        let mut last_err: Option<ApiError> = None;
+
+        for (idx, req) in attempts.into_iter().enumerate() {
+            match self.send_raw_value(req).await {
+                Ok(value) => {
+                    let (parsed_slots, parsed_missing) = parse_liked_artist_slots(&value);
+                    if !parsed_slots.is_empty() {
+                        slots = parsed_slots;
+                        missing_ids = parsed_missing;
+                        last_err = None;
+                        break;
+                    }
+                    let keys = value
+                        .as_object()
+                        .map(|m| m.keys().cloned().collect::<Vec<_>>().join(","))
+                        .unwrap_or_else(|| {
+                            if value.is_array() {
+                                "array(0)".to_owned()
+                            } else {
+                                "non-object".to_owned()
+                            }
+                        });
+                    debug!("likes/artists[{idx}] вернул 0 записей (структура: {keys})");
+                    last_err = None;
+                }
+                Err(ApiError::Unauthorized) => return Err(ApiError::Unauthorized),
+                Err(err) => {
+                    debug!("likes/artists[{idx}] завершился ошибкой: {err}");
+                    if last_err.is_none() {
+                        last_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        if slots.is_empty() {
+            match self.get_liked_artist_ids_via_sync().await {
+                Ok(sync_ids) if !sync_ids.is_empty() => {
+                    info!("collection/sync (likedArtists) вернул {} ID", sync_ids.len());
+                    for id in sync_ids {
+                        missing_ids.push(id.clone());
+                        slots.push(LikedArtistSlot::MissingId(id));
+                    }
+                }
+                Ok(_) => {
+                    info!("collection/sync (likedArtists) вернул 0 ID");
+                }
+                Err(ApiError::Unauthorized) => return Err(ApiError::Unauthorized),
+                Err(sync_err) => {
+                    warn!("collection/sync (likedArtists) завершился ошибкой: {sync_err}");
+                    if let Some(err) = last_err {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+
+        let mut hydrated_by_id: HashMap<String, SearchArtist> = HashMap::new();
+        if !missing_ids.is_empty() {
+            match self.get_artists_meta(&missing_ids).await {
+                Ok(artists) => {
+                    for artist in artists {
+                        if !artist.id.is_empty() && !artist.name.trim().is_empty() {
+                            hydrated_by_id.insert(artist.id.clone(), artist);
+                        }
+                    }
+                }
+                Err(err) => {
+                    warn!("не удалось батчем загрузить метаданные артистов (/artists): {err}");
+                }
+            }
+
+            let still_missing: Vec<String> = missing_ids
+                .into_iter()
+                .filter(|id| !hydrated_by_id.contains_key(id))
+                .collect();
+            if !still_missing.is_empty() {
+                for chunk in still_missing.chunks(6) {
+                    let mut set = tokio::task::JoinSet::new();
+                    for id in chunk {
+                        let client = self.clone();
+                        let id = id.clone();
+                        set.spawn(async move {
+                            let res = client.get_artist_brief_info(&id).await;
+                            (id, res)
+                        });
+                    }
+                    while let Some(joined) = set.join_next().await {
+                        if let Ok((id, Ok(brief))) = joined
+                            && !brief.artist.name.trim().is_empty()
+                        {
+                            hydrated_by_id.insert(id, brief.artist);
+                        }
+                    }
+                }
+            }
+        }
+
+        let slots_count = slots.len();
+        let mut seen = HashSet::new();
+        let mut out = Vec::with_capacity(slots_count);
+        for slot in slots {
+            let artist = match slot {
+                LikedArtistSlot::Ready(artist) => Some(artist),
+                LikedArtistSlot::MissingId(id) => hydrated_by_id.get(&id).cloned(),
+            };
+            if let Some(artist) = artist
+                && !artist.id.is_empty()
+                && !artist.name.trim().is_empty()
+                && seen.insert(artist.id.clone())
+            {
+                out.push(artist);
+            }
+        }
+        if out.is_empty() {
+            out = self.get_history_top_artists(uid).await?;
+        }
+        info!("get_liked_artists: slots={}, result={}", slots_count, out.len());
+        Ok(out)
+    }
+
+    async fn get_history_top_artists(&self, uid: u64) -> Result<Vec<SearchArtist>, ApiError> {
+        let mut scores: HashMap<String, (u64, SearchArtist)> = HashMap::new();
+        let history_path = "/music-history";
+        let user_history_path = format!("/users/{uid}/music-history");
+        let history_attempts = [
+            self.landing_request(Method::GET, history_path)
+                .query(&[("fullModelsCount", "50")]),
+            self.authed_request(Method::GET, history_path)
+                .query(&[("fullModelsCount", "50")]),
+            self.landing_request(Method::GET, &user_history_path)
+                .query(&[("fullModelsCount", "50")]),
+        ];
+
+        for req in history_attempts {
+            match self.send_raw_value(req).await {
+                Ok(val) => {
+                    collect_history_artist_weights(&val, &mut scores);
+                    if !scores.is_empty() {
+                        break;
+                    }
+                }
+                Err(ApiError::Unauthorized) => return Err(ApiError::Unauthorized),
+                Err(err) => {
+                    debug!("music-history fallback error: {err}");
+                }
+            }
+        }
+
+        if scores.len() < 5
+            && let Ok(liked_tracks) = self.get_liked_tracks().await
+        {
+            for track in &liked_tracks {
+                let weight = track.duration_ms.unwrap_or(180_000).clamp(30_000, 600_000);
+                for a in &track.artists {
+                    if a.id.is_empty() || a.name.trim().is_empty() {
+                        continue;
+                    }
+                    let candidate = SearchArtist {
+                        id: a.id.clone(),
+                        name: a.name.clone(),
+                        cover: a.cover.clone(),
+                        covers: a.covers.clone(),
+                        og_image: a.og_image.clone(),
+                        is_liked: Some(false),
+                    };
+                    record_artist_weight(&mut scores, candidate, weight);
+                }
+            }
+        }
+
+        if scores.is_empty()
+            && let Ok(landing_val) = self
+                .send_raw_value(
+                    self.landing_request(Method::GET, "/landing3")
+                        .query(&[("blocks", "artists")]),
+                )
+                .await
+        {
+            collect_landing_artists(&landing_val, &mut scores);
+        }
+
+        if scores.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut ranked: Vec<(u64, SearchArtist)> = scores.into_values().collect();
+        ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.id.cmp(&b.1.id)));
+        ranked.truncate(24);
+
+        let missing_covers: Vec<String> = ranked
+            .iter()
+            .filter(|(_, a)| a.cover.is_none() && a.covers.is_empty() && a.og_image.is_none())
+            .map(|(_, a)| a.id.clone())
+            .collect();
+
+        if !missing_covers.is_empty()
+            && let Ok(hydrated) = self.get_artists_meta(&missing_covers).await
+        {
+            let by_id: HashMap<String, SearchArtist> = hydrated
+                .into_iter()
+                .filter(|a| !a.id.is_empty())
+                .map(|a| (a.id.clone(), a))
+                .collect();
+            for (_, artist) in &mut ranked {
+                if let Some(full) = by_id.get(&artist.id) {
+                    if artist.cover.is_none() {
+                        artist.cover = full.cover.clone();
+                    }
+                    if artist.covers.is_empty() {
+                        artist.covers = full.covers.clone();
+                    }
+                    if artist.og_image.is_none() {
+                        artist.og_image = full.og_image.clone();
+                    }
+                }
+            }
+        }
+
+        let out = ranked
+            .into_iter()
+            .map(|(_, mut artist)| {
+                artist.is_liked = Some(false);
+                artist
+            })
+            .collect();
+        Ok(out)
+    }
+
+    async fn get_liked_artist_ids_via_sync(&self) -> Result<Vec<String>, ApiError> {
+        let sync_body = json!({
+            "likedArtists": {
+                "allValuesRequired": true
+            }
+        });
+        let primary = self
+            .send_raw_value(
+                self.authed_request(Method::POST, "/collection/sync")
+                    .header("X-Yandex-Music-Client", DESKTOP_CLIENT_HEADER)
+                    .json(&sync_body),
+            )
+            .await;
+
+        let value = match primary {
+            Ok(val) => {
+                let ids = extract_sync_liked_artist_ids(&val);
+                if !ids.is_empty() {
+                    return Ok(ids);
+                }
+                val
+            }
+            Err(ApiError::Unauthorized) => return Err(ApiError::Unauthorized),
+            Err(err) => {
+                let fallback = self
+                    .send_raw_value(
+                        self.landing_request(Method::POST, "/collection/sync")
+                            .json(&sync_body),
+                    )
+                    .await;
+                match fallback {
+                    Ok(val) => val,
+                    Err(_) => return Err(err),
+                }
+            }
+        };
+
+        let mut ids = extract_sync_liked_artist_ids(&value);
+        if ids.is_empty()
+            && self.base_url == API_BASE_URL
+            && let Ok(net_val) = self
+                .send_raw_value(
+                    self.landing_request(Method::POST, "/collection/sync")
+                        .json(&sync_body),
+                )
+                .await
+        {
+            ids = extract_sync_liked_artist_ids(&net_val);
+        }
+
+        if ids.is_empty() {
+            let keys = value
+                .pointer("/values/likedArtists")
+                .and_then(Value::as_object)
+                .map(|m| m.keys().cloned().collect::<Vec<_>>().join(","))
+                .unwrap_or_else(|| "none".to_owned());
+            info!("collection/sync likedArtists keys: {keys}");
+        }
+        Ok(ids)
+    }
+
+    /// Загружает метаданные исполнителей батчами через `POST /artists`.
+    pub async fn get_artists_meta(&self, artist_ids: &[String]) -> Result<Vec<SearchArtist>, ApiError> {
+        let mut artists = Vec::with_capacity(artist_ids.len());
+        for chunk in artist_ids.chunks(50) {
+            let form_params: Vec<(&str, &str)> =
+                chunk.iter().map(|id| ("artistIds", id.as_str())).collect();
+            let batch_val = match self
+                .send_raw_value(
+                    self.authed_request(Method::POST, "/artists")
+                        .form(&form_params),
+                )
+                .await
+            {
+                Ok(val) => Ok(val),
+                Err(ApiError::Unauthorized) => return Err(ApiError::Unauthorized),
+                Err(err) => {
+                    let joined = chunk.join(",");
+                    self.send_raw_value(
+                        self.authed_request(Method::POST, "/artists")
+                            .form(&[("artist-ids", joined.as_str())]),
+                    )
+                    .await
+                    .map_err(|_| err)
+                }
+            }?;
+            let entries = liked_entries_array(&batch_val, "artists");
+            let mut parsed_chunk = Vec::new();
+            for entry in entries {
+                if let Some(artist) = parse_search_artist_entry(entry, None) {
+                    parsed_chunk.push(artist);
+                }
+            }
+            if parsed_chunk.is_empty() && !chunk.is_empty() {
+                let joined = chunk.join(",");
+                if let Ok(fallback_val) = self
+                    .send_raw_value(
+                        self.authed_request(Method::POST, "/artists")
+                            .form(&[("artist-ids", joined.as_str())]),
+                    )
+                    .await
+                {
+                    for entry in liked_entries_array(&fallback_val, "artists") {
+                        if let Some(artist) = parse_search_artist_entry(entry, None) {
+                            parsed_chunk.push(artist);
+                        }
+                    }
+                }
+            }
+            artists.append(&mut parsed_chunk);
+        }
+        Ok(artists)
     }
 
     /// Загружает метаданные альбомов батчами через `POST /albums`.
@@ -309,6 +660,23 @@ impl YandexMusicClient {
         Ok(playlist)
     }
 
+    pub async fn rename_playlist(
+        &self,
+        uid: u64,
+        kind: u64,
+        title: &str,
+    ) -> Result<Playlist, ApiError> {
+        let path = format!("/users/{uid}/playlists/{kind}/name");
+        let mut playlist: Playlist = self
+            .send_json(
+                self.authed_request(Method::POST, &path)
+                    .form(&[("value", title)]),
+            )
+            .await?;
+        playlist.set_owner_uid(uid);
+        Ok(playlist)
+    }
+
     pub async fn delete_playlist(&self, uid: u64, kind: u64) -> Result<(), ApiError> {
         let path = format!("/users/{uid}/playlists/{kind}/delete");
         let result: String = self
@@ -323,6 +691,23 @@ impl YandexMusicClient {
         }
     }
 
+fn playlist_track_ref_from_entry(entry: &PlaylistTrackItem) -> Value {
+    let id = if entry.id.is_empty() {
+        entry.track.as_ref().map_or("", |track| track.id.as_str())
+    } else {
+        &entry.id
+    };
+    let album_id = entry.album_id.map(|id| id.to_string()).or_else(|| {
+        entry
+            .track
+            .as_ref()?
+            .albums
+            .first()
+            .map(|album| album.id.clone())
+    });
+    playlist_track_ref(id, album_id.as_deref())
+}
+
     pub async fn remove_playlist_track(
         &self,
         uid: u64,
@@ -331,27 +716,49 @@ impl YandexMusicClient {
         index: usize,
         entry: &PlaylistTrackItem,
     ) -> Result<u64, ApiError> {
-        let id = if entry.id.is_empty() {
-            entry.track.as_ref().map_or("", |track| track.id.as_str())
-        } else {
-            &entry.id
-        };
-        let album_id = entry.album_id.map(|id| id.to_string()).or_else(|| {
-            entry
-                .track
-                .as_ref()?
-                .albums
-                .first()
-                .map(|album| album.id.clone())
-        });
         self.change_playlist(
             uid,
             kind,
             revision,
             json!([{
                 "op": "delete", "from": index, "to": index + 1,
-                "tracks": [playlist_track_ref(id, album_id.as_deref())]
+                "tracks": [Self::playlist_track_ref_from_entry(entry)]
             }]),
+        )
+        .await
+    }
+
+    /// Перемещает трек в плейлисте с позиции `from` на позицию `to`.
+    pub async fn move_playlist_track(
+        &self,
+        uid: u64,
+        kind: u64,
+        revision: u64,
+        from: usize,
+        to: usize,
+        entry: &PlaylistTrackItem,
+    ) -> Result<u64, ApiError> {
+        if from == to {
+            return Ok(revision);
+        }
+        let track_ref = Self::playlist_track_ref_from_entry(entry);
+        self.change_playlist(
+            uid,
+            kind,
+            revision,
+            json!([
+                {
+                    "op": "delete",
+                    "from": from,
+                    "to": from + 1,
+                    "tracks": [track_ref.clone()]
+                },
+                {
+                    "op": "insert",
+                    "at": to,
+                    "tracks": [track_ref]
+                }
+            ]),
         )
         .await
     }
@@ -404,6 +811,64 @@ impl YandexMusicClient {
             }]),
         )
         .await
+    }
+
+    /// Пакетно добавляет треки в плейлист с сохранением порядка очереди.
+    pub async fn add_tracks_to_playlist(
+        &self,
+        uid: u64,
+        kind: u64,
+        mut revision: u64,
+        tracks: &[(String, Option<String>)],
+    ) -> Result<u64, ApiError> {
+        let mut offset = 0usize;
+        for chunk in tracks.chunks(100) {
+            let refs: Vec<Value> = chunk
+                .iter()
+                .map(|(id, album_id)| playlist_track_ref(id, album_id.as_deref()))
+                .collect();
+            revision = self
+                .change_playlist(
+                    uid,
+                    kind,
+                    revision,
+                    json!([{
+                        "op": "insert",
+                        "at": offset,
+                        "tracks": refs
+                    }]),
+                )
+                .await?;
+            offset += chunk.len();
+        }
+        Ok(revision)
+    }
+
+    /// Пакетно удаляет выбранные позиции из плейлиста (индексы обрабатываются с конца).
+    pub async fn remove_playlist_tracks_batch(
+        &self,
+        uid: u64,
+        kind: u64,
+        mut revision: u64,
+        deletions: &[(usize, PlaylistTrackItem)],
+    ) -> Result<u64, ApiError> {
+        let mut sorted: Vec<&(usize, PlaylistTrackItem)> = deletions.iter().collect();
+        sorted.sort_by(|a, b| b.0.cmp(&a.0));
+        for chunk in sorted.chunks(50) {
+            let ops: Vec<Value> = chunk
+                .iter()
+                .map(|(index, entry)| {
+                    json!({
+                        "op": "delete",
+                        "from": *index,
+                        "to": *index + 1,
+                        "tracks": [Self::playlist_track_ref_from_entry(entry)]
+                    })
+                })
+                .collect();
+            revision = self.change_playlist(uid, kind, revision, Value::Array(ops)).await?;
+        }
+        Ok(revision)
     }
 
     async fn change_playlist(
@@ -835,6 +1300,7 @@ impl YandexMusicClient {
         let sign = STANDARD.encode(mac.finalize().into_bytes());
         let ts_str = ts.to_string();
 
+        let mut plus_required = false;
         let path = format!("/tracks/{track_id}/lyrics");
         if let Ok(resp) = self
             .send_json::<LyricsResponse>(
@@ -857,20 +1323,41 @@ impl YandexMusicClient {
             && let Ok(text) = response.text().await
             && !text.trim().is_empty()
         {
-            return Ok(text);
+            if crate::lyrics_cache::is_plus_required_lyrics_stub(&text) {
+                plus_required = true;
+            } else {
+                return Ok(text);
+            }
         }
 
         let sup_path = format!("/tracks/{track_id}/supplement");
-        let sup: SupplementResponse = self
+        let sup: SupplementResponse = match self
             .send_json(self.authed_request(Method::GET, &sup_path))
-            .await?;
+            .await
+        {
+            Ok(sup) => sup,
+            Err(err) if plus_required && !matches!(err, ApiError::Unauthorized) => {
+                return Err(ApiError::ServerMessage(LYRICS_PLUS_REQUIRED_ERR.to_owned()));
+            }
+            Err(err) => return Err(err),
+        };
 
-        sup.lyrics
+        if let Some(text) = sup
+            .lyrics
             .and_then(|l| l.full_lyrics)
             .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| {
-                ApiError::ServerMessage("текст песни для этого трека отсутствует".to_owned())
-            })
+        {
+            if crate::lyrics_cache::is_plus_required_lyrics_stub(&text) {
+                return Err(ApiError::ServerMessage(LYRICS_PLUS_REQUIRED_ERR.to_owned()));
+            }
+            return Ok(text);
+        }
+
+        Err(ApiError::ServerMessage(if plus_required {
+            LYRICS_PLUS_REQUIRED_ERR.to_owned()
+        } else {
+            "текст песни для этого трека отсутствует".to_owned()
+        }))
     }
 
     /// Получает прямую ссылку на аудиопоток трека.
@@ -1597,31 +2084,314 @@ fn liked_entries_array<'a>(value: &'a Value, field: &str) -> &'a [Value] {
     value
         .as_array()
         .or_else(|| value.get(field).and_then(Value::as_array))
+        .or_else(|| value.get("likes").and_then(Value::as_array))
+        .or_else(|| value.get("likedArtists").and_then(Value::as_array))
+        .or_else(|| value.get("items").and_then(Value::as_array))
+        .or_else(|| value.get("values").and_then(Value::as_array))
         .or_else(|| {
-            value
-                .get("library")
-                .and_then(|lib| lib.get(field))
-                .and_then(Value::as_array)
+            value.get(field).and_then(|sub| {
+                sub.get("items")
+                    .or_else(|| sub.get("values"))
+                    .or_else(|| sub.get("liked"))
+                    .and_then(Value::as_array)
+            })
+        })
+        .or_else(|| {
+            value.get("library").and_then(|lib| {
+                lib.get(field)
+                    .or_else(|| lib.get("likes"))
+                    .or_else(|| lib.get("likedArtists"))
+                    .or_else(|| lib.get("items"))
+                    .and_then(Value::as_array)
+            })
+        })
+        .or_else(|| {
+            value.get("data").and_then(|data| {
+                data.get(field)
+                    .or_else(|| data.get("items"))
+                    .or_else(|| data.get("likes"))
+                    .and_then(Value::as_array)
+            })
         })
         .map(Vec::as_slice)
         .unwrap_or(&[])
 }
 
-fn parse_liked_artists_value(value: Value) -> Vec<SearchArtist> {
-    let mut seen = std::collections::HashSet::new();
-    let mut out = Vec::new();
-    for entry in liked_entries_array(&value, "artists") {
-        let candidate = entry.get("artist").unwrap_or(entry);
-        let Ok(artist) = serde_json::from_value::<SearchArtist>(candidate.clone()) else {
+fn extract_sync_liked_artist_ids(value: &Value) -> Vec<String> {
+    let mut candidate_slices: Vec<&[Value]> = Vec::new();
+    for ptr in [
+        "/values/likedArtists/values/liked",
+        "/values/likedArtists/values/artists",
+        "/values/likedArtists/values/likedArtists",
+        "/values/likedArtists/values/items",
+        "/values/likedArtists/values",
+        "/values/likedArtists/liked",
+        "/values/likedArtists/artists",
+        "/likedArtists/values/liked",
+        "/likedArtists/values/artists",
+        "/likedArtists/values",
+        "/likedArtists",
+    ] {
+        if let Some(arr) = value.pointer(ptr).and_then(Value::as_array) {
+            candidate_slices.push(arr.as_slice());
+        }
+    }
+    if candidate_slices.is_empty()
+        && let Some(values_obj) = value
+            .pointer("/values/likedArtists/values")
+            .and_then(Value::as_object)
+    {
+        for (key, val) in values_obj {
+            if !key.to_ascii_lowercase().contains("dislike")
+                && let Some(arr) = val.as_array()
+            {
+                candidate_slices.push(arr.as_slice());
+            }
+        }
+    }
+
+    let mut seen = HashSet::new();
+    let mut ids = Vec::new();
+    for entries in candidate_slices {
+        for entry in entries {
+            let id = extract_json_id(entry).or_else(|| {
+                entry
+                    .get("artistId")
+                    .or_else(|| entry.get("id"))
+                    .or_else(|| entry.get("entityId"))
+                    .or_else(|| entry.pointer("/artist/id"))
+                    .or_else(|| entry.pointer("/value/artistId"))
+                    .or_else(|| entry.pointer("/value/id"))
+                    .or_else(|| entry.get("value"))
+                    .and_then(extract_json_id)
+            });
+            if let Some(id) = id
+                && seen.insert(id.clone())
+            {
+                ids.push(id);
+            }
+        }
+        if !ids.is_empty() {
+            break;
+        }
+    }
+    ids
+}
+
+enum LikedArtistSlot {
+    Ready(SearchArtist),
+    MissingId(String),
+}
+
+fn parse_search_artist_entry(entry: &Value, fallback_id: Option<&str>) -> Option<SearchArtist> {
+    let candidate = entry.get("artist").unwrap_or(entry);
+    let mut artist = match serde_json::from_value::<SearchArtist>(candidate.clone()) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            let name = candidate
+                .get("name")
+                .or_else(|| candidate.get("title"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let cover_uri = candidate
+                .pointer("/cover/uri")
+                .or_else(|| candidate.get("cover"))
+                .or_else(|| candidate.get("coverUri"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let og_image = candidate
+                .get("ogImage")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            SearchArtist {
+                id: candidate
+                    .get("id")
+                    .and_then(extract_json_id)
+                    .unwrap_or_default(),
+                name,
+                cover: cover_uri.map(|uri| models::ArtistCover { uri: Some(uri) }),
+                covers: Vec::new(),
+                og_image,
+                is_liked: None,
+            }
+        }
+    };
+    if artist.id.is_empty() {
+        if let Some(id) = fallback_id
+            .map(str::to_owned)
+            .or_else(|| entry.get("artistId").and_then(extract_json_id))
+            .or_else(|| entry.get("id").and_then(extract_json_id))
+        {
+            artist.id = id;
+        }
+    }
+    if artist.id.is_empty() || artist.name.trim().is_empty() {
+        return None;
+    }
+    Some(artist)
+}
+
+fn record_artist_weight(
+    scores: &mut HashMap<String, (u64, SearchArtist)>,
+    artist: SearchArtist,
+    weight: u64,
+) {
+    if artist.id.is_empty() || artist.name.trim().is_empty() || artist.id == "local" {
+        return;
+    }
+    match scores.get_mut(&artist.id) {
+        Some((total, existing)) => {
+            *total = total.saturating_add(weight);
+            if existing.cover.is_none() && artist.cover.is_some() {
+                existing.cover = artist.cover;
+            }
+            if existing.covers.is_empty() && !artist.covers.is_empty() {
+                existing.covers = artist.covers;
+            }
+            if existing.og_image.is_none() && artist.og_image.is_some() {
+                existing.og_image = artist.og_image;
+            }
+        }
+        None => {
+            scores.insert(artist.id.clone(), (weight, artist));
+        }
+    }
+}
+
+fn collect_history_track_artists(
+    track_item: &Value,
+    scores: &mut HashMap<String, (u64, SearchArtist)>,
+) {
+    let track = track_item
+        .pointer("/data/fullModel")
+        .or_else(|| track_item.get("fullModel"))
+        .or_else(|| track_item.get("track"))
+        .unwrap_or(track_item);
+    let weight = track
+        .get("durationMs")
+        .and_then(Value::as_u64)
+        .unwrap_or(180_000)
+        .clamp(30_000, 600_000);
+    if let Some(artists) = track.get("artists").and_then(Value::as_array) {
+        for entry in artists {
+            if let Some(artist) = parse_search_artist_entry(entry, None) {
+                record_artist_weight(scores, artist, weight);
+            }
+        }
+    }
+}
+
+fn collect_history_artist_weights(
+    value: &Value,
+    scores: &mut HashMap<String, (u64, SearchArtist)>,
+) {
+    let tabs = value
+        .get("historyTabs")
+        .or_else(|| value.get("tabs"))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .or_else(|| value.as_array().map(Vec::as_slice))
+        .unwrap_or(&[]);
+
+    for tab in tabs {
+        let items = tab
+            .get("items")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        for group in items {
+            if let Some(tracks) = group.get("tracks").and_then(Value::as_array) {
+                for track_item in tracks {
+                    collect_history_track_artists(track_item, scores);
+                }
+            }
+            if group.get("artists").is_some() {
+                collect_history_track_artists(group, scores);
+            }
+            for ctx_ptr in ["/context/fullModel", "/data/fullModel"] {
+                if let Some(ctx) = group.pointer(ctx_ptr)
+                    && ctx.get("artists").is_none()
+                    && ctx.get("tracks").is_none()
+                    && let Some(artist) = parse_search_artist_entry(ctx, None)
+                {
+                    record_artist_weight(scores, artist, 180_000);
+                }
+            }
+        }
+    }
+}
+
+fn collect_landing_artists(value: &Value, scores: &mut HashMap<String, (u64, SearchArtist)>) {
+    let Some(blocks) = value.get("blocks").and_then(Value::as_array) else {
+        return;
+    };
+    for block in blocks {
+        let Some(entities) = block.get("entities").and_then(Value::as_array) else {
             continue;
         };
-        if artist.id.is_empty() || artist.name.trim().is_empty() || !seen.insert(artist.id.clone())
-        {
+        for entity in entities {
+            let candidate = entity.get("data").unwrap_or(entity);
+            if candidate.get("artists").is_none()
+                && let Some(artist) = parse_search_artist_entry(candidate, None)
+            {
+                record_artist_weight(scores, artist, 100_000);
+            }
+        }
+    }
+}
+
+fn parse_liked_artist_slots(value: &Value) -> (Vec<LikedArtistSlot>, Vec<String>) {
+    let mut seen_ids = HashSet::new();
+    let mut seen_missing = HashSet::new();
+    let mut slots = Vec::new();
+    let mut missing_ids = Vec::new();
+
+    for entry in liked_entries_array(value, "artists") {
+        if let Some(id) = extract_json_id(entry) {
+            if seen_ids.insert(id.clone()) && seen_missing.insert(id.clone()) {
+                missing_ids.push(id.clone());
+                slots.push(LikedArtistSlot::MissingId(id));
+            }
             continue;
         }
-        out.push(artist);
+
+        let candidate = entry.get("artist").unwrap_or(entry);
+        let fallback_id = candidate
+            .get("id")
+            .and_then(extract_json_id)
+            .or_else(|| entry.get("artistId").and_then(extract_json_id))
+            .or_else(|| entry.get("id").and_then(extract_json_id));
+
+        if let Some(artist) = parse_search_artist_entry(entry, fallback_id.as_deref()) {
+            if seen_ids.insert(artist.id.clone()) {
+                slots.push(LikedArtistSlot::Ready(artist));
+            }
+            continue;
+        }
+
+        if let Some(id) = fallback_id
+            && seen_ids.insert(id.clone())
+            && seen_missing.insert(id.clone())
+        {
+            missing_ids.push(id.clone());
+            slots.push(LikedArtistSlot::MissingId(id));
+        }
     }
-    out
+
+    (slots, missing_ids)
+}
+
+#[cfg(test)]
+fn parse_liked_artists_value(value: Value) -> Vec<SearchArtist> {
+    let (slots, _) = parse_liked_artist_slots(&value);
+    slots
+        .into_iter()
+        .filter_map(|slot| match slot {
+            LikedArtistSlot::Ready(artist) => Some(artist),
+            LikedArtistSlot::MissingId(_) => None,
+        })
+        .collect()
 }
 
 fn extract_json_id(value: &Value) -> Option<String> {
@@ -1786,7 +2556,7 @@ fn cover_http_client() -> Result<&'static Client, ApiError> {
     }
     let builder = Client::builder();
     #[cfg(target_os = "android")]
-    let builder = builder.tls_certs_merge(android_system_certs().iter().cloned());
+    let builder = configure_android_tls(builder);
     let client = builder
         .user_agent(API_USER_AGENT)
         .connect_timeout(Duration::from_secs(5))
@@ -2118,6 +2888,37 @@ mod tests {
             artists[1].og_image.as_deref(),
             Some("avatars.yandex.net/2/%%")
         );
+
+        let wrapped = json!({
+            "likes": [
+                {
+                    "id": 303,
+                    "artist": {
+                        "id": 303,
+                        "name": "Null Covers Artist",
+                        "covers": null,
+                        "cover": { "uri": "avatars.yandex.net/303/%%" }
+                    }
+                },
+                {
+                    "artistId": 404,
+                    "name": "Object Covers Artist",
+                    "covers": { "uri": "avatars.yandex.net/404/%%" }
+                },
+                { "id": 505, "timestamp": "2026-12-01T00:00:00Z" }
+            ]
+        });
+        let (slots, missing) = parse_liked_artist_slots(&wrapped);
+        assert_eq!(slots.len(), 3);
+        assert_eq!(missing, vec!["505".to_owned()]);
+        let ready = parse_liked_artists_value(wrapped);
+        assert_eq!(ready.len(), 2);
+        assert_eq!(ready[0].id, "303");
+        assert_eq!(ready[1].id, "404");
+        assert_eq!(
+            ready[1].covers.first().and_then(|c| c.uri.as_deref()),
+            Some("avatars.yandex.net/404/%%")
+        );
     }
 
     #[test]
@@ -2211,6 +3012,300 @@ mod tests {
         assert_eq!(brief.likes_count, Some(999999));
         assert_eq!(brief.popular_tracks.len(), 1);
     }
+
+    #[tokio::test]
+    async fn hydrates_stub_liked_artists_and_falls_back_to_collection_sync() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = YandexMusicClient::with_test_endpoint(format!(
+            "http://{}",
+            listener.local_addr().unwrap()
+        ));
+
+        let server = tokio::spawn(async move {
+            // Сценарий 1: likes/artists возвращает stub IDs + rich artist, далее POST /artists
+            // возвращает только 101, а 202 добирается через brief-info.
+            // Сценарий 2: likes/artists возвращает [], fallback через /collection/sync -> POST /artists.
+            let responses = [
+                (
+                    "GET /users/7/likes/artists",
+                    json!({
+                        "result": [
+                            { "id": 101, "timestamp": "2026-10-01T00:00:00Z" },
+                            { "artistId": 202 },
+                            { "artist": { "id": 303, "name": "Direct Artist", "covers": null } }
+                        ]
+                    }),
+                ),
+                (
+                    "POST /artists",
+                    json!({
+                        "result": [
+                            { "id": 101, "name": "Batch Artist", "cover": { "uri": "avatars.yandex.net/101/%%" } }
+                        ]
+                    }),
+                ),
+                (
+                    "GET /artists/202/brief-info",
+                    json!({
+                        "result": {
+                            "artist": { "id": 202, "name": "Brief Artist", "covers": null }
+                        }
+                    }),
+                ),
+                ("GET /users/7/likes/artists", json!({ "result": [] })),
+                ("GET /users/7/likes/artists", json!({ "result": [] })),
+                ("GET /users/7/likes/artists", json!({ "result": [] })),
+                (
+                    "POST /collection/sync",
+                    json!({
+                        "result": {
+                            "values": {
+                                "likedArtists": {
+                                    "values": {
+                                        "liked": [{ "artistId": 909 }]
+                                    }
+                                }
+                            }
+                        }
+                    }),
+                ),
+                (
+                    "POST /artists",
+                    json!({
+                        "result": [
+                            { "id": 909, "name": "Synced Artist", "cover": "avatars.yandex.net/909/%%" }
+                        ]
+                    }),
+                ),
+            ];
+
+            for (expected_prefix, payload) in responses {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut line = String::new();
+                socket.read_line(&mut line).await.unwrap();
+                assert!(line.starts_with(expected_prefix), "got `{line}`, expected `{expected_prefix}`");
+                let mut content_len = 0usize;
+                loop {
+                    line.clear();
+                    assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(val) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        content_len = val.trim().parse().unwrap_or(0);
+                    }
+                }
+                if content_len > 0 {
+                    let mut body_buf = vec![0; content_len];
+                    socket.read_exact(&mut body_buf).await.unwrap();
+                }
+                let body = payload.to_string();
+                socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let first = tokio::time::timeout(Duration::from_secs(3), client.get_liked_artists(7))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.len(), 3);
+        assert_eq!(first[0].name, "Batch Artist");
+        assert_eq!(first[1].name, "Brief Artist");
+        assert_eq!(first[2].name, "Direct Artist");
+
+        let second = tokio::time::timeout(Duration::from_secs(3), client.get_liked_artists(7))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].id, "909");
+        assert_eq!(second[0].name, "Synced Artist");
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_music_history_artists_when_explicit_likes_are_empty() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = YandexMusicClient::with_test_endpoint(format!(
+            "http://{}",
+            listener.local_addr().unwrap()
+        ));
+
+        let server = tokio::spawn(async move {
+            let responses = [
+                ("GET /users/7/likes/artists", json!({ "result": [] })),
+                ("GET /users/7/likes/artists", json!({ "result": [] })),
+                ("GET /users/7/likes/artists", json!({ "result": [] })),
+                ("POST /collection/sync", json!({ "result": {} })),
+                (
+                    "GET /music-history",
+                    json!({
+                        "result": {
+                            "historyTabs": [{
+                                "date": "2026-12-29",
+                                "items": [{
+                                    "tracks": [
+                                        { "data": { "fullModel": { "id": "1", "durationMs": 200000, "artists": [{ "id": 11, "name": "CUPSIZE" }] } } },
+                                        { "data": { "fullModel": { "id": "2", "durationMs": 250000, "artists": [{ "id": 22, "name": "Dreamkiller" }] } } },
+                                        { "data": { "fullModel": { "id": "3", "durationMs": 240000, "artists": [{ "id": 22, "name": "Dreamkiller" }] } } }
+                                    ]
+                                }]
+                            }]
+                        }
+                    }),
+                ),
+                ("POST /collection/sync", json!({ "result": {} })),
+                (
+                    "POST /artists",
+                    json!({
+                        "result": [
+                            { "id": 22, "name": "Dreamkiller", "cover": { "uri": "avatars.yandex.net/22/%%" } },
+                            { "id": 11, "name": "CUPSIZE", "cover": "avatars.yandex.net/11/%%" }
+                        ]
+                    }),
+                ),
+            ];
+
+            for (expected_prefix, payload) in responses {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut line = String::new();
+                socket.read_line(&mut line).await.unwrap();
+                assert!(
+                    line.starts_with(expected_prefix),
+                    "ожидался {expected_prefix}, получен {line}"
+                );
+                let mut content_len = 0usize;
+                loop {
+                    let mut header = String::new();
+                    socket.read_line(&mut header).await.unwrap();
+                    if header == "\r\n" || header.is_empty() {
+                        break;
+                    }
+                    if let Some((name, val)) = header.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = val.trim().parse().unwrap_or(0);
+                    }
+                }
+                if content_len > 0 {
+                    let mut body_buf = vec![0u8; content_len];
+                    socket.read_exact(&mut body_buf).await.unwrap();
+                }
+                let body = payload.to_string();
+                socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let artists = tokio::time::timeout(Duration::from_secs(3), client.get_liked_artists(7))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(artists.len(), 2);
+        assert_eq!(artists[0].id, "22");
+        assert_eq!(artists[0].name, "Dreamkiller");
+        assert_eq!(artists[0].is_liked, Some(false));
+        assert_eq!(
+            artists[0].cover.as_ref().and_then(|c| c.uri.as_deref()),
+            Some("avatars.yandex.net/22/%%")
+        );
+        assert_eq!(artists[1].id, "11");
+        assert_eq!(artists[1].name, "CUPSIZE");
+        assert_eq!(
+            artists[1].cover.as_ref().and_then(|c| c.uri.as_deref()),
+            Some("avatars.yandex.net/11/%%")
+        );
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejects_plus_required_lyrics_stub_from_api() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = YandexMusicClient::with_test_endpoint(format!("http://{addr}"));
+        let server = tokio::spawn(async move {
+            for idx in 0..3 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut request_line = String::new();
+                reader.read_line(&mut request_line).await.unwrap();
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).await.unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                }
+                let (content_type, body) = match idx {
+                    0 => (
+                        "application/json",
+                        json!({"result": {"downloadUrl": format!("http://{addr}/lrc")}})
+                            .to_string(),
+                    ),
+                    1 => (
+                        "text/plain; charset=utf-8",
+                        "[00:00.00] Подключите подписку на Плюс, чтобы видеть тексты песен"
+                            .to_owned(),
+                    ),
+                    _ => (
+                        "application/json",
+                        json!({"result": {"lyrics": {"fullLyrics": "Подключите подписку на Плюс, чтобы видеть тексты песен"}}})
+                            .to_string(),
+                    ),
+                };
+                socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let err = tokio::time::timeout(Duration::from_secs(3), client.get_track_lyrics("42"))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ApiError::ServerMessage(ref msg) if msg == LYRICS_PLUS_REQUIRED_ERR
+        ));
+        server.await.unwrap();
+    }
 }
 
 fn parse_similar_tracks_value(value: Value) -> Vec<Track> {
@@ -2266,10 +3361,21 @@ fn parse_artist_brief_value(value: Value) -> Result<models::ArtistBriefInfo, Api
 }
 
 #[cfg(target_os = "android")]
-fn android_system_certs() -> &'static [reqwest::Certificate] {
+pub(crate) fn configure_android_tls(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    // Use tls_certs_only so reqwest 0.13 bypasses rustls-platform-verifier (which errors on Android
+    // when extra roots are merged or JNI is not initialized) and trusts Mozilla + readable system CAs.
+    builder.tls_certs_only(android_root_certs().iter().cloned())
+}
+
+#[cfg(target_os = "android")]
+fn android_root_certs() -> &'static [reqwest::Certificate] {
     static CERTS: std::sync::OnceLock<Vec<reqwest::Certificate>> = std::sync::OnceLock::new();
     CERTS.get_or_init(|| {
-        [
+        let mut certs: Vec<reqwest::Certificate> = webpki_root_certs::TLS_SERVER_ROOT_CERTS
+            .iter()
+            .filter_map(|der| reqwest::Certificate::from_der(der.as_ref()).ok())
+            .collect();
+        let system_certs = [
             "/apex/com.android.conscrypt/cacerts",
             "/system/etc/security/cacerts",
         ]
@@ -2279,7 +3385,8 @@ fn android_system_certs() -> &'static [reqwest::Certificate] {
         .flatten()
         .filter_map(Result::ok)
         .filter_map(|entry| std::fs::read(entry.path()).ok())
-        .filter_map(|pem| reqwest::Certificate::from_pem(&pem).ok())
-        .collect()
+        .filter_map(|pem| reqwest::Certificate::from_pem(&pem).ok());
+        certs.extend(system_certs);
+        certs
     })
 }

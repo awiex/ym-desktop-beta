@@ -19,16 +19,27 @@ use crate::api::models::{
 use crate::api::pins::PinSnapshot;
 use crate::audio_cache::{AudioCacheKey, AudioCacheStatus, CACHE_LIMITS_MB, DiskAudioCache};
 use crate::auth::TokenStore;
-use crate::config::{AudioQuality, EqualizerConfig};
+use crate::config::{AudioQuality, BUILTIN_EQ_PRESETS, EqualizerConfig, find_builtin_eq_preset};
+use crate::catalog::{
+    FolderGroupSummary, LikedFilterMode, LikedSortMode, filter_and_sort_liked_indices,
+    filter_track_indices, group_local_entries_by_folder, normalize_ab_loop, rank_palette_tracks,
+};
 use crate::discord::{DiscordConfig, DiscordRpcHandle, DiscordStatus, TrackInfo};
 use crate::error::{ApiError, YmError};
+use crate::local_files::{LocalFileEntry, LocalLibraryStore, probe_local_audio};
+use crate::lyrics_cache::{ParsedLyrics, load_local_sidecar_for_path, parse_lrc_lyrics};
 use crate::offline::{OfflineLibrary, OfflineStore, PLUS_REQUIRED};
 use crate::player::queue::{PlayQueue, RepeatMode};
 use crate::player::{
     AudioCommand, AudioDeviceList, AudioHandle, FlacBuffer, PlayerEvent, StreamFormat,
     detect_stream_format, list_output_devices,
 };
-use crate::settings::{AppSettings, DiscordPreferences, PlayerPosition, PlayerSession, SavedWave};
+use crate::playlist_io::{self, PlaylistImportSummary};
+use crate::scrobbler;
+use crate::settings::{
+    AppSettings, CustomEqPreset, DiscordPreferences, PlayerPosition, PlayerSession, SavedWave,
+    ScrobblerSettings, TrackBookmark,
+};
 
 const AUDIO_CACHE_CAPACITY: usize = 8;
 const WEB_TRACK_UNAVAILABLE: &str =
@@ -64,6 +75,7 @@ pub enum AppCommand {
         start_index: usize,
     },
     EnqueueNext(Track),
+    EnqueueNextMany(Vec<Track>),
     EditQueue {
         revision: u64,
         edit: QueueEdit,
@@ -128,6 +140,99 @@ pub enum AppCommand {
         reply: oneshot::Sender<Result<(), String>>,
     },
     SetCloseAction(Option<bool>),
+    SetMiniWindowPosition(Option<(i32, i32)>),
+    SetMiniOnTrayMinimize(bool),
+    SetMiniCompactMode(bool),
+    SetMiniAlwaysOnTop(bool),
+    SetLiquidGlass(bool),
+    SetLiquidGlassOptions {
+        strength: u8,
+        opacity: u8,
+    },
+    SetPlaybackSpeed(f32),
+    SetPitchSemitones(f32),
+    SetSkipSilence(bool),
+    BindDeviceEqPreset {
+        device_key: String,
+        preset_name: Option<String>,
+    },
+    GetBuiltinEqPresets(oneshot::Sender<Vec<CustomEqPreset>>),
+    ListLocalFileEntries(oneshot::Sender<Vec<LocalFileEntry>>),
+    GroupLocalFolders(oneshot::Sender<Vec<FolderGroupSummary>>),
+    ParseLrcLyrics {
+        raw: String,
+        reply: oneshot::Sender<ParsedLyrics>,
+    },
+    SetAbLoop {
+        start_ms: Option<u64>,
+        end_ms: Option<u64>,
+    },
+    RankPaletteTracks {
+        tracks: Vec<Track>,
+        query: String,
+        limit: usize,
+        reply: oneshot::Sender<Vec<usize>>,
+    },
+    QuickSearchCatalog {
+        query: String,
+        reply: oneshot::Sender<Result<SearchResults, String>>,
+    },
+    ExportSettings(oneshot::Sender<AppSettings>),
+    ImportSettings {
+        snapshot: AppSettings,
+        reply: oneshot::Sender<Result<AppSettings, String>>,
+    },
+    SaveCustomEqPreset(CustomEqPreset),
+    DeleteCustomEqPreset(String),
+    AddTrackBookmark {
+        track_id: String,
+        position_ms: u64,
+        label: String,
+        reply: oneshot::Sender<Result<Vec<TrackBookmark>, String>>,
+    },
+    RemoveTrackBookmark {
+        id: String,
+        reply: oneshot::Sender<Vec<TrackBookmark>>,
+    },
+    RecordSearchHistory(String),
+    ClearSearchHistory,
+    QueryLikedTracks {
+        tracks: Vec<Track>,
+        mode: LikedFilterMode,
+        sort: LikedSortMode,
+        query: String,
+        reply: oneshot::Sender<Vec<usize>>,
+    },
+    FilterTrackList {
+        tracks: Vec<Track>,
+        query: String,
+        reply: oneshot::Sender<Vec<usize>>,
+    },
+    FormatPlaylistExport {
+        title: String,
+        tracks: Vec<Track>,
+        format: String,
+        reply: oneshot::Sender<String>,
+    },
+    ImportPlaylistContent {
+        title: String,
+        raw: String,
+        reply: oneshot::Sender<Result<PlaylistImportSummary, String>>,
+    },
+    SetScrobblerSettings {
+        scrobbler: ScrobblerSettings,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    ListLocalFiles(oneshot::Sender<Vec<Track>>),
+    AddLocalFiles {
+        paths: Vec<PathBuf>,
+        reply: oneshot::Sender<Result<Vec<Track>, String>>,
+    },
+    RemoveLocalFile {
+        track_id: String,
+        reply: oneshot::Sender<Vec<Track>>,
+    },
+    ClearLocalFiles(oneshot::Sender<Vec<Track>>),
     SetAudioCacheLimit {
         limit_mb: u32,
         reply: oneshot::Sender<Result<(), String>>,
@@ -167,6 +272,7 @@ pub enum AppCommand {
         reply: oneshot::Sender<Result<OfflineLibrary, String>>,
     },
     FetchLyrics(String),
+    GetMiniState(oneshot::Sender<MiniPlaybackSnapshot>),
     SyncUi,
     SaveSession,
     Shutdown,
@@ -186,6 +292,11 @@ pub enum PlaylistEdit {
         title: String,
         public: bool,
     },
+    CreateWithTracks {
+        title: String,
+        public: bool,
+        tracks: Vec<(String, Option<String>)>,
+    },
     Delete {
         kind: u64,
     },
@@ -195,12 +306,38 @@ pub enum PlaylistEdit {
         index: usize,
         track_id: String,
     },
+    AddTracks {
+        kind: u64,
+        tracks: Vec<(String, Option<String>)>,
+    },
+    RemoveTracks {
+        kind: u64,
+        revision: u64,
+        items: Vec<(usize, String)>,
+    },
+    Rename {
+        kind: u64,
+        title: String,
+    },
+    MoveTrack {
+        kind: u64,
+        revision: u64,
+        from: usize,
+        to: usize,
+        track_id: String,
+    },
+    Deduplicate {
+        kind: u64,
+    },
 }
 
 #[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PlaylistEditResult {
     playlist: Option<Playlist>,
     revision: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    removed_count: Option<usize>,
 }
 
 impl PlaylistEdit {
@@ -218,8 +355,62 @@ impl PlaylistEdit {
                         ..PlaylistEditResult::default()
                     })
             }
-            Self::Create { .. } => {
+            Self::Create { .. } | Self::CreateWithTracks { .. }
+                if match &self {
+                    Self::CreateWithTracks { title, .. } => {
+                        title.trim().is_empty() || title.chars().count() > 150
+                    }
+                    _ => true,
+                } =>
+            {
                 return Err("Введите название плейлиста длиной до 150 символов".into());
+            }
+            Self::Rename { kind, title }
+                if kind > 0
+                    && kind != 3
+                    && !title.trim().is_empty()
+                    && title.chars().count() <= 150 =>
+            {
+                api.rename_playlist(uid, kind, title.trim())
+                    .await
+                    .map(|playlist| PlaylistEditResult {
+                        playlist: Some(playlist),
+                        ..PlaylistEditResult::default()
+                    })
+            }
+            Self::Rename { .. } => {
+                return Err("Введите название плейлиста длиной до 150 символов".into());
+            }
+            Self::CreateWithTracks {
+                title,
+                public,
+                tracks,
+            } => {
+                let mut playlist = api
+                    .create_playlist(uid, title.trim(), public)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let yandex_tracks: Vec<(String, Option<String>)> = tracks
+                    .into_iter()
+                    .filter(|(id, _)| !id.is_empty() && !id.starts_with("local:"))
+                    .collect();
+                if !yandex_tracks.is_empty() {
+                    let next_rev = api
+                        .add_tracks_to_playlist(
+                            uid,
+                            playlist.kind,
+                            playlist.revision.unwrap_or(1),
+                            &yandex_tracks,
+                        )
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    playlist.revision = Some(next_rev);
+                    playlist.track_count = Some(yandex_tracks.len() as u64);
+                }
+                return Ok(PlaylistEditResult {
+                    playlist: Some(playlist),
+                    ..PlaylistEditResult::default()
+                });
             }
             Self::Delete { kind } if kind > 0 && kind != 3 => api
                 .delete_playlist(uid, kind)
@@ -252,6 +443,143 @@ impl PlaylistEdit {
                         revision: Some(revision),
                         ..PlaylistEditResult::default()
                     })
+            }
+            Self::AddTracks { kind, tracks } if kind > 0 && kind != 3 => {
+                let yandex_tracks: Vec<(String, Option<String>)> = tracks
+                    .into_iter()
+                    .filter(|(id, _)| !id.is_empty() && !id.starts_with("local:"))
+                    .collect();
+                if yandex_tracks.is_empty() {
+                    return Err("Выберите треки из каталога Яндекс Музыки".into());
+                }
+                let playlist = api
+                    .get_playlist(uid, kind)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let revision = playlist
+                    .revision
+                    .ok_or_else(|| "Сервис не вернул ревизию плейлиста".to_owned())?;
+                let next_rev = api
+                    .add_tracks_to_playlist(uid, kind, revision, &yandex_tracks)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                return Ok(PlaylistEditResult {
+                    revision: Some(next_rev),
+                    removed_count: Some(yandex_tracks.len()),
+                    ..PlaylistEditResult::default()
+                });
+            }
+            Self::RemoveTracks {
+                kind,
+                revision,
+                items,
+            } if kind > 0 && kind != 3 => {
+                let playlist = api
+                    .get_playlist(uid, kind)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if playlist.revision != Some(revision) {
+                    return Err("Плейлист изменился. Обновите список и повторите.".into());
+                }
+                let mut deletions = Vec::with_capacity(items.len());
+                for (idx, tid) in items {
+                    let Some(entry) = playlist.tracks.get(idx).filter(|entry| {
+                        entry
+                            .track
+                            .as_ref()
+                            .map_or(entry.id.as_str(), |t| t.id.as_str())
+                            == tid
+                    }) else {
+                        return Err("Часть выбранных треков не найдена в текущей версии плейлиста.".into());
+                    };
+                    deletions.push((idx, entry.clone()));
+                }
+                if deletions.is_empty() {
+                    return Ok(PlaylistEditResult {
+                        revision: Some(revision),
+                        removed_count: Some(0),
+                        ..PlaylistEditResult::default()
+                    });
+                }
+                let removed = deletions.len();
+                let next_rev = api
+                    .remove_playlist_tracks_batch(uid, kind, revision, &deletions)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                return Ok(PlaylistEditResult {
+                    revision: Some(next_rev),
+                    removed_count: Some(removed),
+                    ..PlaylistEditResult::default()
+                });
+            }
+            Self::MoveTrack {
+                kind,
+                revision,
+                from,
+                to,
+                track_id,
+            } if kind > 0 && kind != 3 => {
+                let playlist = api
+                    .get_playlist(uid, kind)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if to >= playlist.tracks.len() {
+                    return Err("Некорректная позиция трека".into());
+                }
+                let entry = playlist.tracks.get(from).filter(|entry| {
+                    playlist.revision == Some(revision)
+                        && entry
+                            .track
+                            .as_ref()
+                            .map_or(entry.id.as_str(), |track| track.id.as_str())
+                            == track_id
+                });
+                let Some(entry) = entry else {
+                    return Err("Плейлист изменился. Обновите список и повторите.".into());
+                };
+                api.move_playlist_track(uid, kind, revision, from, to, entry)
+                    .await
+                    .map(|revision| PlaylistEditResult {
+                        revision: Some(revision),
+                        ..PlaylistEditResult::default()
+                    })
+            }
+            Self::Deduplicate { kind } if kind > 0 && kind != 3 => {
+                let playlist = api
+                    .get_playlist(uid, kind)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let revision = playlist
+                    .revision
+                    .ok_or_else(|| "Сервис не вернул ревизию плейлиста".to_owned())?;
+                let mut seen = HashSet::new();
+                let mut duplicates = Vec::new();
+                for (index, entry) in playlist.tracks.into_iter().enumerate() {
+                    let tid = entry
+                        .track
+                        .as_ref()
+                        .map_or(entry.id.as_str(), |track| track.id.as_str());
+                    if !tid.is_empty() && !seen.insert(tid.to_owned()) {
+                        duplicates.push((index, entry));
+                    }
+                }
+                if duplicates.is_empty() {
+                    return Ok(PlaylistEditResult {
+                        revision: Some(revision),
+                        removed_count: Some(0),
+                        ..PlaylistEditResult::default()
+                    });
+                }
+                let removed = duplicates.len();
+                let next_rev = api
+                    .remove_playlist_tracks_batch(uid, kind, revision, &duplicates)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                return Ok(PlaylistEditResult {
+                    revision: Some(next_rev),
+                    removed_count: Some(removed),
+                    ..PlaylistEditResult::default()
+                });
             }
             _ => Err(ApiError::ServerMessage(
                 "Этот плейлист нельзя изменить".into(),
@@ -402,15 +730,32 @@ impl CatalogRequest {
                 });
             }
             Self::CollectionMedia => {
-                let (artists, albums) =
+                let (artists_res, albums_res) =
                     tokio::join!(api.get_liked_artists(uid), api.get_liked_albums(uid));
-                let artists = artists?;
-                let albums = albums?;
+                let artists = match artists_res {
+                    Ok(artists) => artists,
+                    Err(ApiError::Unauthorized) => return Err(ApiError::Unauthorized),
+                    Err(err) => {
+                        if albums_res.is_err() {
+                            return Err(err);
+                        }
+                        warn!("не удалось загрузить любимых исполнителей: {err}");
+                        Vec::new()
+                    }
+                };
+                let (albums, upcoming_albums) = match albums_res {
+                    Ok(liked) => (liked.albums, liked.upcoming_albums),
+                    Err(ApiError::Unauthorized) => return Err(ApiError::Unauthorized),
+                    Err(err) => {
+                        warn!("не удалось загрузить любимые альбомы: {err}");
+                        (Vec::new(), Vec::new())
+                    }
+                };
                 return Ok(EngineEvent::CollectionMediaLoaded {
                     request_id,
                     artists,
-                    albums: albums.albums,
-                    upcoming_albums: albums.upcoming_albums,
+                    albums,
+                    upcoming_albums,
                 });
             }
         };
@@ -440,6 +785,20 @@ pub enum PlaybackPhase {
     Paused,
     WaitingForWave,
     Error,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MiniPlaybackSnapshot {
+    pub track: Option<Track>,
+    pub position_ms: u64,
+    pub phase: PlaybackPhase,
+    pub track_liked: bool,
+    pub volume: f32,
+    pub speed: f32,
+    pub pitch_semitones: f32,
+    pub current_index: Option<usize>,
+    pub upcoming: Vec<Track>,
 }
 
 /// События состояния для UI.
@@ -522,6 +881,8 @@ pub enum EngineEvent {
     LyricsLoaded {
         track_id: String,
         lyrics: Option<String>,
+        parsed: Option<ParsedLyrics>,
+        plus_required: bool,
     },
     PlaybackState {
         track: Option<Track>,
@@ -533,10 +894,15 @@ pub enum EngineEvent {
     },
     StreamFormat(StreamFormat),
     PlaybackPosition(Duration),
+    AbLoopUpdated {
+        start_ms: Option<u64>,
+        end_ms: Option<u64>,
+    },
     PlaybackOptions {
         repeat: RepeatMode,
         shuffle: bool,
     },
+    LocalFilesUpdated(Vec<Track>),
     Info(String),
     Error(String),
 }
@@ -572,6 +938,11 @@ enum InternalMsg {
         uid: u64,
         kind: u64,
         result: Result<(), String>,
+    },
+    LocalFilesProbed {
+        entries: Vec<LocalFileEntry>,
+        first_error: Option<String>,
+        reply: oneshot::Sender<Result<Vec<Track>, String>>,
     },
     DislikeSaved {
         account_generation: u64,
@@ -986,11 +1357,14 @@ pub fn spawn_engine(settings: AppSettings) -> Result<EngineHandle, YmError> {
     let (audio, audio_evt_rx) = AudioHandle::spawn(
         settings.equalizer.clone(),
         settings.volume,
+        settings.playback_speed,
         settings.audio_output_device.clone(),
     )?;
     let _ = audio.send(AudioCommand::SetCrossfade(Duration::from_secs(u64::from(
         settings.crossfade_secs,
     ))));
+    let _ = audio.send(AudioCommand::SetPitch(settings.pitch_semitones));
+    let _ = audio.send(AudioCommand::SetSkipSilence(settings.skip_silence));
     let discord = DiscordRpcHandle::spawn(
         DiscordConfig {
             client_id: effective_discord_id,
@@ -1013,6 +1387,13 @@ pub fn spawn_engine(settings: AppSettings) -> Result<EngineHandle, YmError> {
         uid: None,
         token_store: TokenStore::default(),
         offline: OfflineStore::open(settings.offline_dir()),
+        local_files: LocalLibraryStore::load(AppSettings::local_files_path()),
+        scrobble_http: scrobbler::build_http_client(),
+        scrobble_track_id: None,
+        scrobble_started_at: 0,
+        scrobble_accumulated: Duration::ZERO,
+        scrobble_last_tick_at: None,
+        scrobble_submitted: false,
         settings,
         queue: PlayQueue::default(),
         queue_revision: 0,
@@ -1068,6 +1449,9 @@ pub fn spawn_engine(settings: AppSettings) -> Result<EngineHandle, YmError> {
         wave_settings_request_id: None,
         web_skip_pending: None,
         wave_refill_task: None,
+        ab_loop: (None, None),
+        ab_loop_track_id: None,
+        last_ab_seek_at: None,
     };
 
     let (stopped_tx, stopped) = watch::channel(());
@@ -1117,6 +1501,13 @@ struct AppEngine {
     cache_generation: u64,
     disk_cache: DiskAudioCache,
     offline: OfflineStore,
+    local_files: LocalLibraryStore,
+    scrobble_http: reqwest::Client,
+    scrobble_track_id: Option<String>,
+    scrobble_started_at: u64,
+    scrobble_accumulated: Duration,
+    scrobble_last_tick_at: Option<Instant>,
+    scrobble_submitted: bool,
     offline_jobs: HashMap<String, (u64, JoinHandle<()>)>,
     offline_playlist_job: Option<(u64, JoinHandle<()>)>,
     offline_job_id: u64,
@@ -1145,6 +1536,9 @@ struct AppEngine {
     wave_settings_request_id: Option<u64>,
     web_skip_pending: Option<u64>,
     wave_refill_task: Option<JoinHandle<()>>,
+    ab_loop: (Option<u64>, Option<u64>),
+    ab_loop_track_id: Option<String>,
+    last_ab_seek_at: Option<Instant>,
 }
 
 impl AppEngine {
@@ -1156,6 +1550,32 @@ impl AppEngine {
         let (internal_tx, mut internal_rx) = mpsc::channel::<InternalMsg>(32);
         let mut discord_status_rx = self.discord.subscribe_status();
         let mut disk_status_rx = self.disk_cache.subscribe();
+
+        let stale_local = self.local_files.stale_paths();
+        if !stale_local.is_empty() {
+            let tx = internal_tx.clone();
+            let covers_dir = AppSettings::local_covers_dir();
+            tokio::spawn(async move {
+                let entries = tokio::task::spawn_blocking(move || {
+                    stale_local
+                        .into_iter()
+                        .filter_map(|path| probe_local_audio(&path, covers_dir.as_deref()).ok())
+                        .collect::<Vec<_>>()
+                })
+                .await
+                .unwrap_or_default();
+                if !entries.is_empty() {
+                    let (reply, _) = oneshot::channel();
+                    let _ = tx
+                        .send(InternalMsg::LocalFilesProbed {
+                            entries,
+                            first_error: None,
+                            reply,
+                        })
+                        .await;
+                }
+            });
+        }
 
         if let Ok(token) = self.token_store.load_token() {
             self.handle_sign_in(token, false, &internal_tx).await;
@@ -1347,6 +1767,21 @@ impl AppEngine {
                     track.title
                 )));
             }
+            AppCommand::EnqueueNextMany(tracks) => {
+                let count = tracks.len();
+                if count > 0 {
+                    for track in tracks.into_iter().rev() {
+                        self.queue.insert_next(track);
+                    }
+                    self.mark_session_dirty();
+                    self.emit_queue();
+                    self.emit_playback();
+                    self.refresh_preload(internal_tx);
+                    let _ = self
+                        .ui_tx
+                        .send(EngineEvent::Info(format!("Добавлено в очередь: {count}")));
+                }
+            }
             AppCommand::EditQueue { revision, edit } => {
                 if revision != self.queue_revision {
                     self.emit_err("Очередь уже изменилась. Повторите действие.");
@@ -1519,6 +1954,27 @@ impl AppEngine {
                     .map(|name| name.trim().to_owned())
                     .filter(|name| !name.is_empty());
                 self.settings.audio_output_device = normalized.clone();
+                let key = normalized.as_deref().unwrap_or("default");
+                if let Some(preset_name) = self.settings.device_eq_presets.get(key).cloned() {
+                    if let Some(bands) = find_builtin_eq_preset(&preset_name) {
+                        self.settings.equalizer.preset_name = preset_name;
+                        self.settings.equalizer.bands_db = bands;
+                        self.settings.equalizer.enabled = true;
+                        self.audio.update_dsp(self.settings.equalizer.clone());
+                    } else if let Some(custom) = self
+                        .settings
+                        .custom_eq_presets
+                        .iter()
+                        .find(|p| p.name.eq_ignore_ascii_case(&preset_name))
+                        .cloned()
+                    {
+                        self.settings.equalizer.preset_name = custom.name;
+                        self.settings.equalizer.preamp_db = custom.preamp_db;
+                        self.settings.equalizer.bands_db = custom.bands_db;
+                        self.settings.equalizer.enabled = true;
+                        self.audio.update_dsp(self.settings.equalizer.clone());
+                    }
+                }
                 self.settings.save();
                 if let Err(err) = self.audio.send(AudioCommand::SetOutputDevice(normalized)) {
                     self.emit_err(err.to_string());
@@ -1531,6 +1987,9 @@ impl AppEngine {
                 let (Some(api), Some(track)) = (self.api.clone(), self.queue.current()) else {
                     return true;
                 };
+                if track.id.starts_with("local:") {
+                    return true;
+                }
                 let Some(uid) = self.uid else {
                     return true;
                 };
@@ -1606,6 +2065,10 @@ impl AppEngine {
                 track_id,
                 album_id,
             } => {
+                if track_id.starts_with("local:") {
+                    self.emit_err("Локальные файлы нельзя добавить в плейлист Яндекс Музыки");
+                    return true;
+                }
                 let Some(api) = self
                     .api
                     .clone()
@@ -1658,9 +2121,29 @@ impl AppEngine {
                     return true;
                 };
                 let write = self.playlist_write.clone();
+                let ui_tx = self.ui_tx.clone();
+                let notify_kind = match &edit {
+                    PlaylistEdit::Deduplicate { kind }
+                    | PlaylistEdit::MoveTrack { kind, .. }
+                    | PlaylistEdit::AddTracks { kind, .. }
+                    | PlaylistEdit::RemoveTracks { kind, .. } => Some(*kind),
+                    _ => None,
+                };
+                let always_notify = matches!(
+                    &edit,
+                    PlaylistEdit::MoveTrack { .. }
+                        | PlaylistEdit::AddTracks { .. }
+                        | PlaylistEdit::RemoveTracks { .. }
+                );
                 tokio::spawn(async move {
                     let _guard = write.lock().await;
-                    let _ = reply.send(edit.apply(&api, uid).await);
+                    let result = edit.apply(&api, uid).await;
+                    if let (Ok(res), Some(kind)) = (&result, notify_kind)
+                        && (always_notify || res.removed_count.unwrap_or(0) > 0)
+                    {
+                        let _ = ui_tx.send(EngineEvent::PlaylistTracksChanged { uid, kind });
+                    }
+                    let _ = reply.send(result);
                 });
             }
             AppCommand::SetTrackLiked {
@@ -1668,6 +2151,10 @@ impl AppEngine {
                 liked,
                 reply,
             } => {
+                if track_id.starts_with("local:") {
+                    let _ = reply.send(Err("Локальные файлы нельзя добавить в «Мне нравится»".into()));
+                    return true;
+                }
                 let (Some(api), Some(uid)) = (self.api.clone(), self.uid) else {
                     let _ = reply.send(Err("Аккаунт не авторизован".into()));
                     return true;
@@ -1700,6 +2187,12 @@ impl AppEngine {
                 let _ = reply.send(result);
             }
             AppCommand::GetTrackSimilar { track_id, reply } => {
+                if track_id.starts_with("local:") {
+                    let _ = reply.send(Err(
+                        "Похожие треки доступны только для каталога Яндекс Музыки".into(),
+                    ));
+                    return true;
+                }
                 let Some(api) = self.api.clone() else {
                     let _ = reply.send(Err("Аккаунт не авторизован".into()));
                     return true;
@@ -1757,6 +2250,441 @@ impl AppEngine {
                 let _ = self
                     .ui_tx
                     .send(EngineEvent::SettingsUpdated(self.settings.clone()));
+            }
+            AppCommand::SetMiniWindowPosition(position) => {
+                self.settings.mini_window_position = position;
+                self.settings.save();
+            }
+            AppCommand::SetMiniOnTrayMinimize(enabled) => {
+                self.settings.mini_on_tray_minimize = enabled;
+                self.settings.save();
+                let _ = self
+                    .ui_tx
+                    .send(EngineEvent::SettingsUpdated(self.settings.clone()));
+            }
+            AppCommand::SetMiniCompactMode(compact) => {
+                self.settings.mini_compact = compact;
+                self.settings.save();
+                let _ = self
+                    .ui_tx
+                    .send(EngineEvent::SettingsUpdated(self.settings.clone()));
+            }
+            AppCommand::SetMiniAlwaysOnTop(enabled) => {
+                self.settings.mini_always_on_top = enabled;
+                self.settings.save();
+                let _ = self
+                    .ui_tx
+                    .send(EngineEvent::SettingsUpdated(self.settings.clone()));
+            }
+            AppCommand::SetLiquidGlass(enabled) => {
+                self.settings.liquid_glass = enabled;
+                self.settings.save();
+                let _ = self
+                    .ui_tx
+                    .send(EngineEvent::SettingsUpdated(self.settings.clone()));
+            }
+            AppCommand::SetLiquidGlassOptions { strength, opacity } => {
+                self.settings.liquid_glass_strength = strength.min(100);
+                self.settings.liquid_glass_opacity = opacity.clamp(20, 90);
+                self.settings.save();
+                let _ = self
+                    .ui_tx
+                    .send(EngineEvent::SettingsUpdated(self.settings.clone()));
+            }
+            AppCommand::SetPlaybackSpeed(speed) => {
+                let normalized = crate::settings::normalize_playback_speed(speed);
+                self.settings.playback_speed = normalized;
+                self.settings.save();
+                if let Err(err) = self.audio.send(AudioCommand::SetSpeed(normalized)) {
+                    self.emit_err(err.to_string());
+                }
+                self.refresh_preload(internal_tx);
+                let _ = self
+                    .ui_tx
+                    .send(EngineEvent::SettingsUpdated(self.settings.clone()));
+            }
+            AppCommand::SetPitchSemitones(semitones) => {
+                let normalized = crate::settings::normalize_pitch_semitones(semitones);
+                self.settings.pitch_semitones = normalized;
+                self.settings.save();
+                if let Err(err) = self.audio.send(AudioCommand::SetPitch(normalized)) {
+                    self.emit_err(err.to_string());
+                }
+                let _ = self
+                    .ui_tx
+                    .send(EngineEvent::SettingsUpdated(self.settings.clone()));
+            }
+            AppCommand::SetSkipSilence(enabled) => {
+                self.settings.skip_silence = enabled;
+                self.settings.save();
+                if let Err(err) = self.audio.send(AudioCommand::SetSkipSilence(enabled)) {
+                    self.emit_err(err.to_string());
+                }
+                let _ = self
+                    .ui_tx
+                    .send(EngineEvent::SettingsUpdated(self.settings.clone()));
+            }
+            AppCommand::BindDeviceEqPreset {
+                device_key,
+                preset_name,
+            } => {
+                let key = device_key.trim();
+                if !key.is_empty() {
+                    if let Some(name) = preset_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        self.settings
+                            .device_eq_presets
+                            .insert(key.to_owned(), name.to_owned());
+                    } else {
+                        self.settings.device_eq_presets.remove(key);
+                    }
+                    self.settings.save();
+                    let _ = self
+                        .ui_tx
+                        .send(EngineEvent::SettingsUpdated(self.settings.clone()));
+                }
+            }
+            AppCommand::GetBuiltinEqPresets(reply) => {
+                let list = BUILTIN_EQ_PRESETS
+                    .iter()
+                    .map(|(name, bands)| CustomEqPreset {
+                        name: (*name).to_owned(),
+                        preamp_db: 0.0,
+                        bands_db: *bands,
+                    })
+                    .collect();
+                let _ = reply.send(list);
+            }
+            AppCommand::ListLocalFileEntries(reply) => {
+                let _ = reply.send(self.local_files.entries().to_vec());
+            }
+            AppCommand::GroupLocalFolders(reply) => {
+                let _ = reply.send(group_local_entries_by_folder(self.local_files.entries()));
+            }
+            AppCommand::ParseLrcLyrics { raw, reply } => {
+                let _ = reply.send(parse_lrc_lyrics(&raw));
+            }
+            AppCommand::SetAbLoop { start_ms, end_ms } => {
+                let next = normalize_ab_loop(start_ms, end_ms);
+                self.ab_loop = next;
+                self.ab_loop_track_id = self.queue.current().map(|t| t.id.clone());
+                self.last_ab_seek_at = None;
+                let _ = self.ui_tx.send(EngineEvent::AbLoopUpdated {
+                    start_ms: next.0,
+                    end_ms: next.1,
+                });
+            }
+            AppCommand::RankPaletteTracks {
+                tracks,
+                query,
+                limit,
+                reply,
+            } => {
+                let _ = reply.send(rank_palette_tracks(&tracks, &query, limit));
+            }
+            AppCommand::QuickSearchCatalog { query, reply } => {
+                let trimmed = query.trim().to_owned();
+                if trimmed.len() < 2 {
+                    let _ = reply.send(Ok(SearchResults::default()));
+                    return true;
+                }
+                let Some(api) = self.api.clone() else {
+                    let _ = reply.send(Ok(SearchResults::default()));
+                    return true;
+                };
+                tokio::spawn(async move {
+                    let result = api
+                        .search_all(&trimmed, 0)
+                        .await
+                        .map_err(|error| error.to_string());
+                    let _ = reply.send(result);
+                });
+            }
+            AppCommand::ExportSettings(reply) => {
+                let _ = reply.send(self.settings.clone());
+            }
+            AppCommand::ImportSettings { mut snapshot, reply } => {
+                let before_web = self.is_web_free_mode();
+                let before_quality = self.settings.quality;
+                snapshot.crossfade_secs =
+                    crate::settings::normalize_crossfade_secs(snapshot.crossfade_secs);
+                snapshot.playback_speed =
+                    crate::settings::normalize_playback_speed(snapshot.playback_speed);
+                snapshot.pitch_semitones =
+                    crate::settings::normalize_pitch_semitones(snapshot.pitch_semitones);
+                snapshot.liquid_glass_strength = snapshot.liquid_glass_strength.min(100);
+                snapshot.liquid_glass_opacity = snapshot.liquid_glass_opacity.clamp(20, 90);
+                snapshot.volume = if snapshot.volume.is_finite() {
+                    snapshot.volume.clamp(0.0, 2.0)
+                } else {
+                    0.35
+                };
+                if !snapshot
+                    .offline_directory
+                    .as_ref()
+                    .is_some_and(|dir| dir.is_dir())
+                {
+                    snapshot.offline_directory = None;
+                }
+                self.settings = snapshot;
+                self.settings.save();
+                self.audio.update_dsp(self.settings.equalizer.clone());
+                let _ = self.audio.send(AudioCommand::SetVolume(self.settings.volume));
+                let _ = self.audio.send(AudioCommand::SetCrossfade(Duration::from_secs(
+                    u64::from(self.settings.crossfade_secs),
+                )));
+                let _ = self
+                    .audio
+                    .send(AudioCommand::SetSpeed(self.settings.playback_speed));
+                let _ = self
+                    .audio
+                    .send(AudioCommand::SetPitch(self.settings.pitch_semitones));
+                let _ = self
+                    .audio
+                    .send(AudioCommand::SetSkipSilence(self.settings.skip_silence));
+                let _ = self.audio.send(AudioCommand::SetOutputDevice(
+                    self.settings.audio_output_device.clone(),
+                ));
+                self.apply_discord_settings();
+                if CACHE_LIMITS_MB.contains(&self.settings.audio_cache_limit_mb) {
+                    let _ = self
+                        .disk_cache
+                        .set_limit(self.settings.audio_cache_limit_mb)
+                        .await;
+                }
+                if before_web != self.is_web_free_mode() {
+                    self.refresh_streaming_policy(internal_tx, true).await;
+                } else if before_quality != self.settings.quality {
+                    self.clear_cache();
+                    self.clear_preload();
+                    self.refresh_preload(internal_tx);
+                }
+                let _ = self
+                    .ui_tx
+                    .send(EngineEvent::SettingsUpdated(self.settings.clone()));
+                let _ = reply.send(Ok(self.settings.clone()));
+            }
+            AppCommand::SaveCustomEqPreset(mut preset) => {
+                preset.name = preset.name.trim().to_owned();
+                if preset.name.is_empty() {
+                    return true;
+                }
+                preset.preamp_db = preset.preamp_db.clamp(-12.0, 12.0);
+                for band in &mut preset.bands_db {
+                    *band = band.clamp(-12.0, 12.0);
+                }
+                if let Some(existing) = self
+                    .settings
+                    .custom_eq_presets
+                    .iter_mut()
+                    .find(|p| p.name.eq_ignore_ascii_case(&preset.name))
+                {
+                    *existing = preset.clone();
+                } else {
+                    self.settings.custom_eq_presets.push(preset.clone());
+                }
+                self.settings.equalizer.preset_name = preset.name;
+                self.settings.equalizer.preamp_db = preset.preamp_db;
+                self.settings.equalizer.bands_db = preset.bands_db;
+                self.settings.equalizer.enabled = true;
+                self.settings.save();
+                self.audio.update_dsp(self.settings.equalizer.clone());
+                let _ = self
+                    .ui_tx
+                    .send(EngineEvent::SettingsUpdated(self.settings.clone()));
+            }
+            AppCommand::DeleteCustomEqPreset(name) => {
+                let target = name.trim();
+                self.settings
+                    .custom_eq_presets
+                    .retain(|p| !p.name.eq_ignore_ascii_case(target));
+                if self
+                    .settings
+                    .equalizer
+                    .preset_name
+                    .eq_ignore_ascii_case(target)
+                {
+                    self.settings.equalizer.preset_name = "Свой".to_owned();
+                }
+                self.settings.save();
+                let _ = self
+                    .ui_tx
+                    .send(EngineEvent::SettingsUpdated(self.settings.clone()));
+            }
+            AppCommand::AddTrackBookmark {
+                track_id,
+                position_ms,
+                label,
+                reply,
+            } => {
+                if track_id.trim().is_empty() {
+                    let _ = reply.send(Err("Отсутствует ID трека".into()));
+                    return true;
+                }
+                let id = uuid::Uuid::new_v4().to_string();
+                let clean_label = if label.trim().is_empty() {
+                    let sec = position_ms / 1000;
+                    format!("{}:{:02}", sec / 60, sec % 60)
+                } else {
+                    label.trim().chars().take(80).collect()
+                };
+                self.settings.bookmarks.push(TrackBookmark {
+                    id,
+                    track_id,
+                    position_ms,
+                    label: clean_label,
+                });
+                self.settings.bookmarks.sort_by_key(|b| b.position_ms);
+                self.settings.save();
+                let _ = self
+                    .ui_tx
+                    .send(EngineEvent::SettingsUpdated(self.settings.clone()));
+                let _ = reply.send(Ok(self.settings.bookmarks.clone()));
+            }
+            AppCommand::RemoveTrackBookmark { id, reply } => {
+                self.settings.bookmarks.retain(|b| b.id != id);
+                self.settings.save();
+                let _ = self
+                    .ui_tx
+                    .send(EngineEvent::SettingsUpdated(self.settings.clone()));
+                let _ = reply.send(self.settings.bookmarks.clone());
+            }
+            AppCommand::RecordSearchHistory(query) => {
+                let clean = query.trim().to_owned();
+                if clean.chars().count() >= 2 {
+                    let lower = clean.to_lowercase();
+                    self.settings
+                        .search_history
+                        .retain(|item| item.to_lowercase() != lower);
+                    self.settings.search_history.insert(0, clean);
+                    self.settings.search_history.truncate(15);
+                    self.settings.save();
+                    let _ = self
+                        .ui_tx
+                        .send(EngineEvent::SettingsUpdated(self.settings.clone()));
+                }
+            }
+            AppCommand::ClearSearchHistory => {
+                self.settings.search_history.clear();
+                self.settings.save();
+                let _ = self
+                    .ui_tx
+                    .send(EngineEvent::SettingsUpdated(self.settings.clone()));
+            }
+            AppCommand::QueryLikedTracks {
+                tracks,
+                mode,
+                sort,
+                query,
+                reply,
+            } => {
+                let offline_ids: HashSet<String> = self
+                    .uid
+                    .filter(|_| !self.is_web_free_mode())
+                    .and_then(|uid| self.offline.list(uid).ok())
+                    .map(|lib| lib.tracks.into_iter().map(|entry| entry.track.id).collect())
+                    .unwrap_or_default();
+                let indices = filter_and_sort_liked_indices(&tracks, &offline_ids, mode, sort, &query);
+                let _ = reply.send(indices);
+            }
+            AppCommand::FilterTrackList {
+                tracks,
+                query,
+                reply,
+            } => {
+                let indices = filter_track_indices(&tracks, &query);
+                let _ = reply.send(indices);
+            }
+            AppCommand::FormatPlaylistExport {
+                title,
+                tracks,
+                format,
+                reply,
+            } => {
+                let local_store = &self.local_files;
+                let content = if format.eq_ignore_ascii_case("txt") {
+                    playlist_io::format_txt(&tracks)
+                } else {
+                    playlist_io::format_m3u8(&title, &tracks, |id| {
+                        local_store
+                            .path_for(id)
+                            .map(|p| p.to_string_lossy().into_owned())
+                    })
+                };
+                let _ = reply.send(content);
+            }
+            AppCommand::ImportPlaylistContent { title, raw, reply } => {
+                let (Some(api), Some(uid)) = (self.api.clone(), self.uid) else {
+                    let _ = reply.send(Err("Войдите в аккаунт для импорта плейлиста".into()));
+                    return true;
+                };
+                let items = playlist_io::parse_import_items(&raw);
+                let write = self.playlist_write.clone();
+                tokio::spawn(async move {
+                    let _guard = write.lock().await;
+                    let result = playlist_io::import_playlist_items(api, uid, &title, items).await;
+                    let _ = reply.send(result);
+                });
+            }
+            AppCommand::SetScrobblerSettings { scrobbler, reply } => {
+                self.settings.scrobbler = scrobbler;
+                self.settings.save();
+                let _ = self
+                    .ui_tx
+                    .send(EngineEvent::SettingsUpdated(self.settings.clone()));
+                let _ = reply.send(Ok(()));
+            }
+            AppCommand::ListLocalFiles(reply) => {
+                let _ = reply.send(self.local_files.tracks());
+            }
+            AppCommand::AddLocalFiles { paths, reply } => {
+                let tx = internal_tx.clone();
+                let covers_dir = AppSettings::local_covers_dir();
+                tokio::spawn(async move {
+                    let (entries, first_error) = tokio::task::spawn_blocking(move || {
+                        let mut ok = Vec::new();
+                        let mut first_err = None;
+                        for path in paths {
+                            match probe_local_audio(&path, covers_dir.as_deref()) {
+                                Ok(entry) => ok.push(entry),
+                                Err(err) => {
+                                    if first_err.is_none() {
+                                        first_err = Some(err);
+                                    }
+                                }
+                            }
+                        }
+                        (ok, first_err)
+                    })
+                    .await
+                    .unwrap_or_else(|err| (Vec::new(), Some(err.to_string())));
+                    let _ = tx
+                        .send(InternalMsg::LocalFilesProbed {
+                            entries,
+                            first_error,
+                            reply,
+                        })
+                        .await;
+                });
+            }
+            AppCommand::RemoveLocalFile { track_id, reply } => {
+                self.local_files.remove(&track_id);
+                let tracks = self.local_files.tracks();
+                let _ = self
+                    .ui_tx
+                    .send(EngineEvent::LocalFilesUpdated(tracks.clone()));
+                let _ = reply.send(tracks);
+            }
+            AppCommand::ClearLocalFiles(reply) => {
+                self.local_files.clear();
+                let tracks = self.local_files.tracks();
+                let _ = self
+                    .ui_tx
+                    .send(EngineEvent::LocalFilesUpdated(tracks.clone()));
+                let _ = reply.send(tracks);
             }
             AppCommand::SetAudioCacheLimit { limit_mb, reply } => {
                 if self.is_web_free_mode() {
@@ -1867,29 +2795,107 @@ impl AppEngine {
                 let _ = reply.send(result);
             }
             AppCommand::FetchLyrics(track_id) => {
-                let Some(api) = self.api.clone() else {
-                    let _ = self.ui_tx.send(EngineEvent::LyricsLoaded {
-                        track_id,
-                        lyrics: None,
-                    });
-                    return true;
-                };
+                let offline = self.offline_mode;
+                let api = self.api.clone();
                 let ui_tx = self.ui_tx.clone();
+                let local_path = if track_id.starts_with("local:") {
+                    self.local_files.path_for(&track_id)
+                } else {
+                    None
+                };
                 tokio::spawn(async move {
-                    let lyrics = match api.get_track_lyrics(&track_id).await {
-                        Ok(lyrics) => Some(lyrics),
-                        Err(err) => {
-                            debug!("не удалось получить текст трека {track_id}: {err}");
-                            None
+                    let (lyrics, plus_required) = if track_id.starts_with("local:") {
+                        let local = tokio::task::spawn_blocking(move || {
+                            local_path.and_then(|p| load_local_sidecar_for_path(&p))
+                        })
+                        .await
+                        .unwrap_or(None);
+                        (local, false)
+                    } else if let Some(api) = api.filter(|_| !offline) {
+                        match api.get_track_lyrics(&track_id).await {
+                            Ok(text) => {
+                                let tid = track_id.clone();
+                                let copy = text.clone();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    crate::lyrics_cache::write_cached_lyrics(&tid, &copy);
+                                })
+                                .await;
+                                (Some(text), false)
+                            }
+                            Err(err) => {
+                                let plus_err = matches!(
+                                    &err,
+                                    ApiError::ServerMessage(msg)
+                                        if msg == crate::api::LYRICS_PLUS_REQUIRED_ERR
+                                );
+                                debug!("не удалось получить текст трека {track_id}: {err}");
+                                let tid = track_id.clone();
+                                let cached = tokio::task::spawn_blocking(move || {
+                                    crate::lyrics_cache::read_cached_lyrics(&tid)
+                                })
+                                .await
+                                .unwrap_or(None);
+                                let needs_plus = plus_err && cached.is_none();
+                                (cached, needs_plus)
+                            }
                         }
+                    } else {
+                        let tid = track_id.clone();
+                        let cached = tokio::task::spawn_blocking(move || {
+                            crate::lyrics_cache::read_cached_lyrics(&tid)
+                        })
+                        .await
+                        .unwrap_or(None);
+                        (cached, false)
                     };
-                    let _ = ui_tx.send(EngineEvent::LyricsLoaded { track_id, lyrics });
+                    let parsed = lyrics.as_deref().map(parse_lrc_lyrics);
+                    let _ = ui_tx.send(EngineEvent::LyricsLoaded {
+                        track_id,
+                        lyrics,
+                        parsed,
+                        plus_required,
+                    });
+                });
+            }
+            AppCommand::GetMiniState(reply) => {
+                let track = match self.phase {
+                    PlaybackPhase::Idle | PlaybackPhase::WaitingForWave => None,
+                    _ => self.queue.current().cloned(),
+                };
+                let track_liked = track
+                    .as_ref()
+                    .is_some_and(|t| self.liked_track_ids.contains(&t.id));
+                let current_index = self.queue.current_index();
+                let upcoming = match current_index {
+                    Some(idx) => self
+                        .queue
+                        .tracks()
+                        .iter()
+                        .skip(idx + 1)
+                        .take(8)
+                        .cloned()
+                        .collect(),
+                    None => Vec::new(),
+                };
+                let _ = reply.send(MiniPlaybackSnapshot {
+                    track,
+                    position_ms: self.position.as_millis() as u64,
+                    phase: self.phase,
+                    track_liked,
+                    volume: self.settings.volume,
+                    speed: self.settings.playback_speed,
+                    pitch_semitones: self.settings.pitch_semitones,
+                    current_index,
+                    upcoming,
                 });
             }
             AppCommand::SyncUi => {
                 let _ = self
                     .ui_tx
                     .send(EngineEvent::SettingsUpdated(self.settings.clone()));
+                let _ = self
+                    .ui_tx
+                    .send(EngineEvent::LocalFilesUpdated(self.local_files.tracks()));
                 let _ = self
                     .ui_tx
                     .send(EngineEvent::AudioCacheStatus(self.disk_cache.status()));
@@ -2300,6 +3306,10 @@ impl AppEngine {
         reply: OfflineDownloadReply,
         internal_tx: &mpsc::Sender<InternalMsg>,
     ) {
+        if track_id.starts_with("local:") {
+            let _ = reply.send(Err("Локальный файл уже сохранён на компьютере".into()));
+            return;
+        }
         if self.is_web_free_mode() {
             let _ = reply.send(Err("Офлайн-загрузка недоступна в веб-режиме".into()));
             return;
@@ -2486,11 +3496,29 @@ impl AppEngine {
         self.track_started = false;
         self.next_prefetch_at = None;
         self.current_stream_format = None;
+        self.reset_scrobble();
+    }
+
+    fn reset_ab_loop_for_track(&mut self, next_track_id: Option<&str>) {
+        if self.ab_loop_track_id.as_deref() == next_track_id && next_track_id.is_some() {
+            return;
+        }
+        let had_loop = self.ab_loop != (None, None);
+        self.ab_loop = (None, None);
+        self.ab_loop_track_id = next_track_id.map(str::to_owned);
+        self.last_ab_seek_at = None;
+        if had_loop {
+            let _ = self.ui_tx.send(EngineEvent::AbLoopUpdated {
+                start_ms: None,
+                end_ms: None,
+            });
+        }
     }
 
     fn stop_playback(&mut self, phase: PlaybackPhase) {
         self.invalidate_audio_load();
         self.clear_preload();
+        self.reset_ab_loop_for_track(None);
         self.phase = phase;
         self.position = Duration::ZERO;
         let _ = self.audio.send(AudioCommand::Stop);
@@ -2662,6 +3690,7 @@ impl AppEngine {
                 self.current_stream_format = Some(preloaded.format.clone());
                 self.load_started_at = Some(Instant::now());
                 self.position = Duration::ZERO;
+                self.reset_ab_loop_for_track(Some(&next_track.id));
                 self.phase = PlaybackPhase::Loading;
                 self.play_when_ready = true;
                 self.note_position();
@@ -2718,14 +3747,18 @@ impl AppEngine {
         restore_paused: bool,
         fade_out: Duration,
     ) {
-        let (Some(_), Some(track)) = (self.uid, self.queue.current().cloned()) else {
+        let Some(track) = self.queue.current().cloned() else {
             return;
         };
+        if self.uid.is_none() && !track.id.starts_with("local:") {
+            return;
+        }
 
         let should_fade =
             !restore_paused && !fade_out.is_zero() && self.phase == PlaybackPhase::Playing;
         self.invalidate_audio_load();
         self.clear_preload();
+        self.reset_ab_loop_for_track(Some(&track.id));
         self.load_started_at = Some(Instant::now());
         self.position = position;
         self.phase = if restore_paused {
@@ -2761,6 +3794,65 @@ impl AppEngine {
         internal_tx: &mpsc::Sender<InternalMsg>,
         failed_local: Option<TrackAudio>,
     ) {
+        if track.id.starts_with("local:") {
+            let seq = self.active_fetch_seq;
+            let cache_generation = self.cache_generation;
+            let disk_cache = self.disk_cache.clone();
+            let disk_key =
+                AudioCacheKey::new(self.uid.unwrap_or(0), &track.id, self.settings.quality);
+            let disk_generation = disk_cache.generation();
+            let local_path = self.local_files.path_for(&track.id);
+            let tx = internal_tx.clone();
+            let handle = tokio::spawn(async move {
+                let event = match local_path {
+                    Some(path) => match tokio::task::spawn_blocking(move || std::fs::read(&path))
+                        .await
+                    {
+                        Ok(Ok(raw)) => {
+                            let bytes: Arc<[u8]> = Arc::from(raw);
+                            let format = detect_stream_format(
+                                &track.id,
+                                &bytes,
+                                None,
+                                None,
+                                track.duration_ms,
+                            );
+                            InternalMsg::AudioFetched {
+                                seq,
+                                cache_generation,
+                                track,
+                                streamed: false,
+                                audio: TrackAudio {
+                                    bytes,
+                                    disk_key,
+                                    disk_generation,
+                                    origin: AudioOrigin::Offline,
+                                    format,
+                                },
+                            }
+                        }
+                        Ok(Err(err)) => InternalMsg::FetchFailed {
+                            seq,
+                            track_id: track.id,
+                            error: format!("Не удалось прочитать файл с диска: {err}"),
+                        },
+                        Err(err) => InternalMsg::FetchFailed {
+                            seq,
+                            track_id: track.id,
+                            error: format!("Ошибка чтения локального файла: {err}"),
+                        },
+                    },
+                    None => InternalMsg::FetchFailed {
+                        seq,
+                        track_id: track.id,
+                        error: "Локальный файл не найден в списке".into(),
+                    },
+                };
+                let _ = tx.send(event).await;
+            });
+            self.active_fetch_task = Some(handle);
+            return;
+        }
         let (Some(api), Some(uid)) = (self.api.clone(), self.uid) else {
             return;
         };
@@ -3017,7 +4109,8 @@ impl AppEngine {
             self.next_prefetch_at = None;
             self.maybe_prefetch_next(internal_tx);
         } else {
-            let remaining_delay = delay_threshold.saturating_sub(position);
+            let speed = f64::from(self.settings.playback_speed.max(0.5));
+            let remaining_delay = delay_threshold.saturating_sub(position).div_f64(speed);
             self.next_prefetch_at = Some(tokio::time::Instant::now() + remaining_delay);
         }
     }
@@ -3062,11 +4155,63 @@ impl AppEngine {
     }
 
     fn maybe_prefetch_next(&mut self, internal_tx: &mpsc::Sender<InternalMsg>) {
-        let (Some(api), Some(uid), Some(next_track)) = (
-            self.api.clone(),
-            self.uid,
-            self.queue.peek_next(self.wave_active).cloned(),
-        ) else {
+        let Some(next_track) = self.queue.peek_next(self.wave_active).cloned() else {
+            return;
+        };
+        if next_track.id.starts_with("local:") {
+            if self
+                .preloaded
+                .as_ref()
+                .is_some_and(|p| p.track.id == next_track.id)
+                || self.preloading_track_id.as_deref() == Some(next_track.id.as_str())
+            {
+                return;
+            }
+            let Some(local_path) = self.local_files.path_for(&next_track.id) else {
+                return;
+            };
+            let track_id = next_track.id.clone();
+            self.preloading_track_id = Some(track_id.clone());
+            let cache_generation = self.cache_generation;
+            let disk_key =
+                AudioCacheKey::new(self.uid.unwrap_or(0), &track_id, self.settings.quality);
+            let disk_generation = self.disk_cache.generation();
+            let tx = internal_tx.clone();
+            let id_for_task = track_id.clone();
+            let task = tokio::spawn(async move {
+                let loaded = tokio::task::spawn_blocking(move || std::fs::read(&local_path))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .map(|raw| {
+                        let bytes: Arc<[u8]> = Arc::from(raw);
+                        let format = detect_stream_format(
+                            &id_for_task,
+                            &bytes,
+                            None,
+                            None,
+                            next_track.duration_ms,
+                        );
+                        TrackAudio {
+                            bytes,
+                            disk_key,
+                            disk_generation,
+                            origin: AudioOrigin::Offline,
+                            format,
+                        }
+                    });
+                let _ = tx
+                    .send(InternalMsg::PrefetchReady {
+                        cache_generation,
+                        track: next_track,
+                        audio: loaded,
+                    })
+                    .await;
+            });
+            self.cache.in_flight.insert(track_id, task);
+            return;
+        }
+        let (Some(api), Some(uid)) = (self.api.clone(), self.uid) else {
             return;
         };
         if self
@@ -3460,6 +4605,9 @@ impl AppEngine {
     }
 
     fn send_track_feedback(&self, event: &'static str, track: &Track, played: Option<f64>) {
+        if track.id.starts_with("local:") {
+            return;
+        }
         if self.wave_active {
             let batch = self.wave_track_batches.get(&track.id).cloned();
             self.send_wave_feedback(event, batch, Some(track.feedback_id()), played);
@@ -3506,11 +4654,77 @@ impl AppEngine {
         });
     }
 
+    fn reset_scrobble(&mut self) {
+        self.scrobble_track_id = None;
+        self.scrobble_started_at = 0;
+        self.scrobble_accumulated = Duration::ZERO;
+        self.scrobble_last_tick_at = None;
+        self.scrobble_submitted = false;
+    }
+
+    fn tick_scrobble(&mut self) {
+        let now = Instant::now();
+        if let Some(prev) = self.scrobble_last_tick_at.replace(now) {
+            let delta = now
+                .saturating_duration_since(prev)
+                .min(Duration::from_secs(3));
+            self.scrobble_accumulated = self.scrobble_accumulated.saturating_add(delta);
+        }
+        if self.scrobble_submitted {
+            return;
+        }
+        let Some(track) = self.queue.current() else {
+            return;
+        };
+        if self.scrobble_track_id.as_deref() != Some(track.id.as_str()) {
+            return;
+        }
+        let duration_ms = track.duration_ms.unwrap_or(0);
+        if duration_ms < 30_000 {
+            return;
+        }
+        let threshold_ms = (duration_ms / 2).min(240_000);
+        if (self.scrobble_accumulated.as_millis() as u64) < threshold_ms {
+            return;
+        }
+        self.scrobble_submitted = true;
+        let cfg = self.settings.scrobbler.clone();
+        if (!cfg.listenbrainz_enabled || cfg.listenbrainz_token.trim().is_empty())
+            && !cfg.lastfm_ready()
+        {
+            return;
+        }
+        let http = self.scrobble_http.clone();
+        let track_clone = track.clone();
+        let started_at = self.scrobble_started_at;
+        tokio::spawn(async move {
+            scrobbler::submit_scrobble(&http, &cfg, &track_clone, started_at).await;
+        });
+    }
+
     fn report_track_started(&mut self) {
         if !self.track_started {
             self.track_started = true;
-            if let Some(track) = self.queue.current() {
-                self.send_track_feedback("trackStarted", track, None);
+            if let Some(track) = self.queue.current().cloned() {
+                self.send_track_feedback("trackStarted", &track, None);
+                let now_unix = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                self.scrobble_track_id = Some(track.id.clone());
+                self.scrobble_started_at = now_unix;
+                self.scrobble_accumulated = Duration::ZERO;
+                self.scrobble_last_tick_at = Some(Instant::now());
+                self.scrobble_submitted = false;
+                let cfg = self.settings.scrobbler.clone();
+                if (cfg.listenbrainz_enabled && !cfg.listenbrainz_token.trim().is_empty())
+                    || cfg.lastfm_ready()
+                {
+                    let http = self.scrobble_http.clone();
+                    tokio::spawn(async move {
+                        scrobbler::submit_now_playing(&http, &cfg, &track).await;
+                    });
+                }
             }
         }
     }
@@ -3684,6 +4898,30 @@ impl AppEngine {
                         }
                     }
                     Err(message) => self.emit_err(message),
+                }
+            }
+            InternalMsg::LocalFilesProbed {
+                entries,
+                first_error,
+                reply,
+            } => {
+                if entries.is_empty() {
+                    let msg = first_error.unwrap_or_else(|| {
+                        "Не найдено поддерживаемых аудиофайлов (MP3, FLAC, M4A, AAC)".into()
+                    });
+                    let _ = reply.send(Err(msg));
+                } else {
+                    self.local_files.upsert_entries(entries);
+                    let tracks = self.local_files.tracks();
+                    let _ = self
+                        .ui_tx
+                        .send(EngineEvent::LocalFilesUpdated(tracks.clone()));
+                    if let Some(err) = first_error {
+                        let _ = self.ui_tx.send(EngineEvent::Info(format!(
+                            "Часть файлов пропущена: {err}"
+                        )));
+                    }
+                    let _ = reply.send(Ok(tracks));
                 }
             }
             InternalMsg::DislikeSaved {
@@ -4016,6 +5254,7 @@ impl AppEngine {
                 position,
                 is_paused,
             } if outgoing_playback_id == self.active_fetch_seq => {
+                self.tick_scrobble();
                 if let Some(track) = self.queue.current().cloned() {
                     let played = track
                         .duration_ms
@@ -4054,6 +5293,7 @@ impl AppEngine {
                     self.load_started_at = None;
                     self.restoring_track = false;
                     self.track_started = false;
+                    self.reset_scrobble();
                     self.web_skip_pending = None;
                     if let Some(audio) = preloaded
                         .pending_disk_record
@@ -4102,6 +5342,9 @@ impl AppEngine {
                 self.note_position();
                 if !is_paused {
                     self.report_track_started();
+                    self.tick_scrobble();
+                } else {
+                    self.scrobble_last_tick_at = None;
                 }
                 if self.phase == previous_phase {
                     let _ = self.ui_tx.send(EngineEvent::PlaybackPosition(position));
@@ -4114,9 +5357,21 @@ impl AppEngine {
                 if !is_paused && self.next_prefetch_at.is_none() {
                     self.schedule_next_prefetch(position, internal_tx);
                 }
+                if !is_paused
+                    && let (Some(a), Some(b)) = self.ab_loop
+                    && b > a
+                    && (position.as_millis() as u64) >= b
+                    && self
+                        .last_ab_seek_at
+                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(250))
+                {
+                    self.last_ab_seek_at = Some(Instant::now());
+                    self.seek(Duration::from_millis(a));
+                }
                 self.sync_discord();
             }
             PlayerEvent::TrackEnded { playback_id } if playback_id == self.active_fetch_seq => {
+                self.tick_scrobble();
                 if let Some(track) = self.queue.current().cloned() {
                     let played = track
                         .duration_ms

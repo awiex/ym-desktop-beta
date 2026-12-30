@@ -17,7 +17,7 @@
   border-top: 1px solid var(--border);
   overflow: visible;
 }
-:is(.android-app, .ios-app) .sidebar :is(.sidebar-toggle, .playlist-section-heading, .playlists-list, .user-block, .profile-trigger-chevron) { display: none; }
+:is(.android-app, .ios-app) .sidebar :is(.sidebar-toggle, .playlist-section-heading, .playlists-list, .user-block, .profile-trigger-chevron, .nav-btn-desktop-only) { display: none; }
 :is(.android-app, .ios-app) #sidebar-nav { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); padding: 0; gap: 0; }
 :is(.android-app, .ios-app) #sidebar-nav .nav-btn {
   display: flex;
@@ -67,7 +67,8 @@
   min-height: 44px;
   padding: 6px 12px 6px 6px;
 }
-:is(.android-app, .ios-app) .settings-row:has(:is(#setting-autostart, #setting-close-action, #setting-ui-scale, #offline-directory-choose)) { display: none; }
+:is(.android-app, .ios-app) .settings-row:has(:is(#setting-autostart, #setting-mini-on-tray, #setting-close-action, #setting-ui-scale, #offline-directory-choose)) { display: none; }
+:is(.android-app, .ios-app) :is(#offline-source-tabs, #btn-add-local-files, #btn-clear-local, #btn-local-folder-mode, #btn-import-playlist, #playlist-menu-export, .topbar-palette-btn, #btn-export-queue, .queue-filter-bar, #btn-bind-device-eq, #eq-device-binding-status, #btn-lyrics-quote-card, #ctx-file-info) { display: none !important; }
 .ios-app :is(#android-live-updates-row, #legacy-ui-scale-row) { display: none; }
 .ios-app #app-shell > .sidebar {
   height: var(--mobile-nav-height, calc(60px + env(safe-area-inset-bottom, 0px)));
@@ -390,7 +391,7 @@
     background: var(--accent-color, #ffcc00);
     transform-origin: left center;
     transform: scaleX(var(--seek-fraction, 0));
-    transition: transform 180ms linear;
+    transition: none;
     pointer-events: none;
   }
 
@@ -581,10 +582,11 @@
     transition: opacity 0.45s ease, transform 0.6s ease;
   }
 
-  #wave-view[data-mobile-stage="playing"]:not(.wave-still):not([data-wave-style="minimal"]) .wave-cloud {
+  #wave-view[data-mobile-stage="playing"]:not(.wave-still):not([data-wave-style="minimal"]):not([data-wave-style="jellyfish"]) .wave-cloud {
     animation: mobile-wave-jellyfish 6.4s ease-in-out infinite alternate;
   }
-  #wave-view[data-wave-style="minimal"] .wave-cloud {
+  #wave-view[data-wave-style="minimal"] .wave-cloud,
+  #wave-view[data-wave-style="jellyfish"] .wave-cloud {
     animation: none;
   }
 
@@ -1098,10 +1100,12 @@
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
   #wave-pills .wave-language-group .wave-filter {
-    flex-direction: column;
-    min-height: 58px;
-    padding: 8px 4px;
-    gap: 5px;
+    flex-direction: row;
+    min-height: 36px;
+    padding: 6px 5px;
+    gap: 4px;
+    font-size: 11px;
+    white-space: nowrap;
   }
   #wave-pills .wave-genre-group .wave-filter {
     padding-inline: 5px;
@@ -1111,9 +1115,6 @@
   #wave-pills .wave-style-group .wave-filter {
     white-space: normal;
     line-height: 1.2;
-  }
-  #wave-pills .wave-style-group .wave-filter:last-child {
-    grid-column: 1 / -1;
   }
 
   #wave-pills .wave-activity-group .wave-filter,
@@ -1648,8 +1649,8 @@
     border-radius: 0;
     clip-path: none;
     transform-origin: left center;
-    transform: scaleX(var(--seek-fraction, 0));
-    transition: transform 180ms linear;
+    transform: translate3d(calc((var(--seek-fraction, 0) - 1) * 100%), 0, 0);
+    transition: none;
   }
 
   .track-capsule.is-scrubbing::before,
@@ -2633,6 +2634,10 @@
   #wave-pills .wave-settings-group .wave-setting-options,
   #wave-pills .wave-card-group .wave-setting-options {
     grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  #wave-pills .wave-style-group .wave-setting-options {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
   #wave-pills .wave-mood-group .wave-setting-options,

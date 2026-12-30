@@ -27,6 +27,10 @@
   z-index: 30;
 }
 
+:is(.android-app, .ios-app) #sidebar-nav .nav-btn-desktop-only {
+  display: none !important;
+}
+
 :is(.android-app, .ios-app) #sidebar-nav {
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
@@ -434,23 +438,118 @@
   border-radius: 12px;
 }
 
-:is(.android-app, .ios-app) #wave-pills.wave-settings-popover {
+:is(.android-app, .ios-app) #wave-pills.wave-settings-popover,
+:is(.android-app, .ios-app) #wave-pills.wave-settings-popover:popover-open {
+  display: flex !important;
+  flex-direction: column !important;
   inset: auto 0 0 0 !important;
+  left: 0 !important;
+  right: 0 !important;
   width: 100% !important;
   max-width: 100vw !important;
-  max-height: 82dvh !important;
+  max-height: 84dvh !important;
   border-radius: 22px 22px 0 0 !important;
   border-bottom: 0 !important;
   background: var(--mobile-sheet-bg) !important;
   margin: 0 !important;
+  padding: 0 !important;
+  gap: 0 !important;
+  transform: translate3d(0, 14px, 0) !important;
+  overflow: hidden !important;
+}
+
+:is(.android-app, .ios-app) #wave-pills.wave-settings-popover.is-expanded {
+  transform: translate3d(0, 0, 0) !important;
+}
+
+:is(.android-app, .ios-app) #wave-pills .wave-settings-header {
+  height: auto !important;
+  flex: 0 0 auto !important;
+  position: relative !important;
+  z-index: 2 !important;
+  margin-bottom: 12px !important;
+  padding: 12px 16px 10px !important;
+  background: var(--mobile-sheet-bg) !important;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06) !important;
+}
+
+:is(.android-app, .ios-app) #wave-pills .wave-settings-title-row {
+  display: grid !important;
+  grid-template-columns: minmax(0, 1fr) auto !important;
+  grid-template-rows: auto auto !important;
+  align-items: center !important;
+  column-gap: 8px !important;
+  row-gap: 10px !important;
+}
+
+:is(.android-app, .ios-app) #wave-pills .wave-title-stack {
+  grid-column: 1;
+  grid-row: 1;
+  min-width: 0;
+}
+
+:is(.android-app, .ios-app) #wave-pills .wave-header-actions {
+  grid-column: 2;
+  grid-row: 1;
+  justify-self: end !important;
+  align-self: center !important;
+  flex: none !important;
+}
+
+:is(.android-app, .ios-app) #wave-pills .wave-settings-tabs {
+  grid-column: 1 / -1 !important;
+  grid-row: 2 !important;
+  display: grid !important;
+  grid-template-columns: 1fr 1fr !important;
+  width: 100% !important;
+  margin-top: 0 !important;
+}
+
+:is(.android-app, .ios-app) #wave-pills .wave-settings-body {
+  flex: 1 1 auto !important;
+  min-height: 0 !important;
+  overflow-y: auto !important;
+  -webkit-overflow-scrolling: touch;
+  padding: 4px 16px max(28px, calc(20px + env(safe-area-inset-bottom, 0px))) !important;
+}
+
+:is(.android-app, .ios-app) #wave-pills .wave-tab-panel-columns {
+  grid-template-columns: minmax(0, 1fr) !important;
+  gap: 12px !important;
+}
+
+:is(.android-app, .ios-app) #wave-pills .wave-seg-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
+}
+
+:is(.android-app, .ios-app) #wave-pills :is(.wave-seg-3, .wave-language-group) .wave-filter {
+  flex-direction: row !important;
+  align-items: center !important;
+  justify-content: center !important;
+  min-height: 36px !important;
+  padding: 6px 4px !important;
+  gap: 4px !important;
+  font-size: 11px !important;
+  white-space: nowrap !important;
+}
+
+:is(.android-app, .ios-app) #wave-pills :is(.wave-seg-3, .wave-language-group) .wave-filter svg {
+  width: 12.5px !important;
+  height: 12.5px !important;
+  flex: none !important;
+}
+
+:is(.android-app, .ios-app) #wave-pills .wave-visual-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  gap: 8px;
+}
+
+:is(.android-app, .ios-app) #wave-pills .wvc-preview {
+  height: 76px;
 }
 
 :is(.android-app, .ios-app) #wave-pills::backdrop {
   background: rgb(5 4 9 / 64%);
-}
-
-:is(.android-app, .ios-app) .wave-settings-header {
-  padding-top: 6px;
 }
 
 :is(.android-app, .ios-app) .mobile-player-subsheet {
@@ -669,8 +768,8 @@
 :is(.android-app, .ios-app) .mobile-settings-index {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 14px 14px max(24px, env(safe-area-inset-bottom, 0px));
+  gap: 10px;
+  padding: 14px 14px max(40px, calc(28px + env(safe-area-inset-bottom, 0px)));
   overflow-y: auto;
   flex: 1;
 }
@@ -681,15 +780,53 @@
   align-items: center;
   gap: 12px;
   width: 100%;
-  min-height: 62px;
-  padding: 10px 12px;
-  border-radius: 16px;
-  border: 1px solid var(--border);
-  background: var(--surface-1);
+  min-height: 64px;
+  padding: 11px 14px;
+  border-radius: 18px;
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.055), rgba(255, 255, 255, 0.028));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 8px 22px rgba(0, 0, 0, 0.24);
   color: var(--text);
   font: inherit;
   text-align: left;
   transition: transform 120ms ease, background-color 140ms ease;
+}
+
+:is(.android-app, .ios-app) #settings-modal .settings-scroll {
+  padding-bottom: max(40px, calc(28px + env(safe-area-inset-bottom, 0px))) !important;
+}
+
+:is(.android-app, .ios-app) #settings-modal .settings-group {
+  border-radius: 18px;
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.045), rgba(255, 255, 255, 0.02));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+:is(.android-app, .ios-app) #settings-modal .toggle-switch input:checked + .toggle-track {
+  background: var(--accent-color) !important;
+  border-color: color-mix(in srgb, var(--accent-color) 80%, #fff) !important;
+}
+
+:is(.android-app, .ios-app) #settings-modal .toggle-switch input:checked + .toggle-track::after {
+  background: var(--accent-contrast, #111114) !important;
+}
+
+:is(.android-app, .ios-app) #eq-modal .eq-scroll {
+  padding-bottom: max(40px, calc(28px + env(safe-area-inset-bottom, 0px))) !important;
+}
+
+:is(.android-app, .ios-app) #eq-modal .modal-card {
+  background: var(--mobile-sheet-bg, #101016);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 24px 60px rgba(0, 0, 0, 0.65);
+}
+
+:is(.android-app, .ios-app) body.liquid-glass-on :is(.track-capsule, .mobile-settings-index-row, #settings-modal .settings-group) {
+  border-color: rgba(255, 255, 255, 0.14);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2), 0 12px 28px rgba(0, 0, 0, 0.34);
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
 }
 
 :is(.android-app, .ios-app) .mobile-settings-index-row:active {

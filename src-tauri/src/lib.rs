@@ -47,11 +47,16 @@ use ym_core::audio_cache::AudioCacheStatus;
 use ym_core::engine::{PlaylistEdit, PlaylistEditResult, PlaylistTrackList, QueueEdit};
 use ym_core::offline::OfflineLibrary;
 use ym_core::{
-    Album, AppCommand, AppSettings, AudioDeviceList, AudioQuality, CatalogRequest,
-    DiscordPreferences, DiscordStatus, EngineEvent, EngineHandle, EqualizerConfig, PlaybackPhase,
-    Playlist, RepeatMode, SearchArtist, SearchResults, StreamFormat, Track,
-    build_oauth_authorize_url, extract_token_from_redirect, spawn_engine,
+    Album, AppCommand, AppSettings, AudioDeviceList, AudioQuality, CatalogRequest, CustomEqPreset,
+    DiscordPreferences, DiscordStatus, EngineEvent, EngineHandle, EqualizerConfig,
+    FolderGroupSummary, LikedFilterMode, LikedSortMode, LocalFileEntry, MiniPlaybackSnapshot,
+    ParsedLyrics, PlaybackPhase, Playlist, PlaylistImportSummary, RepeatMode, ScrobblerSettings,
+    SearchArtist, SearchResults, StreamFormat, Track, TrackBookmark, UpdateCheckInfo,
+    build_oauth_authorize_url, check_github_latest_release, extract_token_from_redirect,
+    lastfm_exchange_session, lastfm_request_auth_token, spawn_engine,
 };
+#[cfg(windows)]
+use ym_core::is_supported_audio_path;
 
 #[cfg(windows)]
 const BG_POSITION_INTERVAL: Duration = Duration::from_millis(1500);
@@ -78,15 +83,30 @@ struct AppState {
     shutdown_finished: AtomicBool,
     #[cfg(windows)]
     window_active: AtomicBool,
+    #[cfg(windows)]
+    hidden_to_tray: AtomicBool,
+    #[cfg(windows)]
+    mini_position: Mutex<Option<(i32, i32)>>,
+    #[cfg(windows)]
+    mini_on_tray_minimize: AtomicBool,
+    #[cfg(windows)]
+    mini_compact: AtomicBool,
+    #[cfg(windows)]
+    mini_always_on_top: AtomicBool,
+    #[cfg(windows)]
+    mini_queue_open: AtomicBool,
 }
 
 #[cfg(windows)]
 const TRAY_ID: &str = "ym-tray";
 #[cfg(windows)]
-const TRAY_TITLE: &str = "Яндекс Музыка Beta";
+const TRAY_TITLE: &str = "Sonata Beta";
 
 #[cfg(windows)]
 fn show_main_window(app: &AppHandle) {
+    app.state::<AppState>()
+        .hidden_to_tray
+        .store(false, Ordering::Relaxed);
     if let Some(window) = app.get_window("main") {
         let result = window
             .show()
@@ -101,6 +121,31 @@ fn show_main_window(app: &AppHandle) {
             .store(visible, Ordering::Relaxed);
         let _ = window.emit("ym://wallpaper-visible", visible);
         let _ = window.emit("ym://window-active", visible);
+        return;
+    }
+
+    // Zero-WebView restore: recreate the destroyed main window using tauri.conf.json defaults.
+    match WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+        .title("Sonata Beta — Desktop")
+        .inner_size(1240.0, 800.0)
+        .min_inner_size(800.0, 600.0)
+        .resizable(true)
+        .transparent(false)
+        .additional_browser_args(
+            "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,TranslateUI \
+             --disable-background-networking --disable-component-update --no-first-run",
+        )
+        .build()
+    {
+        Ok(window) => {
+            let _ = window.set_focus();
+            app.state::<AppState>()
+                .window_active
+                .store(true, Ordering::Relaxed);
+            let _ = window.emit("ym://wallpaper-visible", true);
+            let _ = window.emit("ym://window-active", true);
+        }
+        Err(error) => warn!("не удалось пересоздать главное окно из трея: {error}"),
     }
 }
 
@@ -110,7 +155,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<TrayMenuItems> {
     let open = MenuItem::with_id(
         app,
         "tray-open",
-        "Открыть Яндекс Музыку",
+        "Открыть Sonata Beta",
         true,
         None::<&str>,
     )?;
@@ -158,13 +203,19 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<TrayMenuItems> {
             let command = match event.id().as_ref() {
                 "tray-open" => return show_main_window(app),
                 "tray-mini" => {
-                    if let Err(error) = toggle_mini_player_inner(app) {
-                        warn!("не удалось переключить мини-плеер из трея: {error}");
-                    }
+                    let app = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        if let Err(error) = toggle_mini_player_inner(&app) {
+                            warn!("не удалось переключить мини-плеер из трея: {error}");
+                        }
+                    });
                     return;
                 }
                 "tray-wave" => AppCommand::StartMyWave,
-                "tray-quit" => return app.exit(0),
+                "tray-quit" => {
+                    hide_mini_player_inner(app);
+                    return app.exit(0);
+                }
                 "tray-toggle" => AppCommand::TogglePause,
                 "tray-next" => AppCommand::Next,
                 "tray-prev" => AppCommand::Prev,
@@ -368,9 +419,12 @@ enum UiPayload {
     LyricsLoaded {
         track_id: String,
         lyrics: Option<String>,
+        parsed: Option<ParsedLyrics>,
+        plus_required: bool,
     },
     PlaybackState {
         track: Option<Track>,
+        track_liked: bool,
         next_track: Option<Track>,
         position_ms: u64,
         phase: PlaybackPhase,
@@ -384,6 +438,13 @@ enum UiPayload {
     },
     PlaybackPosition {
         position_ms: u64,
+    },
+    AbLoopUpdated {
+        start_ms: Option<u64>,
+        end_ms: Option<u64>,
+    },
+    LocalFilesUpdated {
+        tracks: Vec<Track>,
     },
     Info {
         message: String,
@@ -453,6 +514,11 @@ fn open_releases_page(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn check_for_updates() -> Result<UpdateCheckInfo, String> {
+    check_github_latest_release(env!("CARGO_PKG_VERSION")).await
+}
+
+#[tauri::command]
 async fn toggle_current_track_like(state: State<'_, AppState>) -> Result<(), String> {
     state
         .engine
@@ -462,26 +528,144 @@ async fn toggle_current_track_like(state: State<'_, AppState>) -> Result<(), Str
 }
 
 #[cfg(windows)]
-fn toggle_mini_player_inner(app: &AppHandle) -> Result<bool, String> {
-    if let Some(window) = app.get_webview_window("mini") {
-        let _ = window.close();
-        return Ok(false);
+fn is_mini_pos_visible_on_monitor(app: &AppHandle, x: i32, y: i32) -> bool {
+    let Ok(monitors) = app.available_monitors() else {
+        return true;
+    };
+    if monitors.is_empty() {
+        return true;
     }
-    tauri::WebviewWindowBuilder::new(app, "mini", tauri::WebviewUrl::App("mini.html".into()))
+    monitors.into_iter().any(|monitor| {
+        let pos = monitor.position();
+        let size = monitor.size();
+        let right = pos.x.saturating_add(size.width as i32);
+        let bottom = pos.y.saturating_add(size.height as i32);
+        x.saturating_add(120) > pos.x
+            && x < right.saturating_sub(40)
+            && y.saturating_add(60) > pos.y
+            && y < bottom.saturating_sub(40)
+    })
+}
+
+#[cfg(windows)]
+fn save_mini_position_from_window(window: &tauri::Window) {
+    if !window.is_visible().unwrap_or(false) || window.is_minimized().unwrap_or(false) {
+        return;
+    }
+    if let Ok(pos) = window.outer_position()
+        && is_mini_pos_visible_on_monitor(window.app_handle(), pos.x, pos.y)
+    {
+        let state = window.state::<AppState>();
+        if let Ok(mut guard) = state.mini_position.lock() {
+            *guard = Some((pos.x, pos.y));
+        }
+        let _ = state
+            .engine
+            .try_send(AppCommand::SetMiniWindowPosition(Some((pos.x, pos.y))));
+    }
+}
+
+#[cfg(windows)]
+fn hide_mini_player_inner(app: &AppHandle) {
+    if let Some(window) = app.get_window("mini") {
+        save_mini_position_from_window(&window);
+        let _ = window.hide();
+    }
+}
+
+#[cfg(windows)]
+const MINI_FULL_HEIGHT: f64 = 154.0;
+#[cfg(windows)]
+const MINI_QUEUE_HEIGHT: f64 = 330.0;
+#[cfg(windows)]
+const MINI_COMPACT_HEIGHT: f64 = 62.0;
+
+#[cfg(windows)]
+fn apply_mini_window_size(window: &tauri::WebviewWindow, compact: bool, queue_open: bool) {
+    let height = if compact {
+        MINI_COMPACT_HEIGHT
+    } else if queue_open {
+        MINI_QUEUE_HEIGHT
+    } else {
+        MINI_FULL_HEIGHT
+    };
+    let min_h = if compact { MINI_COMPACT_HEIGHT } else { 146.0 };
+    let _ = window.set_min_size(Some(tauri::LogicalSize::new(340.0, MINI_COMPACT_HEIGHT)));
+    let _ = window.set_size(tauri::LogicalSize::new(392.0, height));
+    let _ = window.set_min_size(Some(tauri::LogicalSize::new(340.0, min_h)));
+}
+
+#[cfg(windows)]
+fn show_mini_player_inner(app: &AppHandle) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let saved_pos = state
+        .mini_position
+        .lock()
+        .ok()
+        .and_then(|pos| *pos)
+        .filter(|&(x, y)| is_mini_pos_visible_on_monitor(app, x, y));
+    let compact = state.mini_compact.load(Ordering::Relaxed);
+    let always_on_top = state.mini_always_on_top.load(Ordering::Relaxed);
+    let queue_open = state.mini_queue_open.load(Ordering::Relaxed);
+
+    if let Some(window) = app.get_webview_window("mini") {
+        apply_mini_window_size(&window, compact, queue_open);
+        let _ = window.set_always_on_top(always_on_top);
+        if let Some((x, y)) = saved_pos {
+            let _ = window.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
+                x, y,
+            )));
+        }
+        window.show().map_err(|error| error.to_string())?;
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+        let _ = app.emit_to("mini", "ym://mini-sync", ());
+        return Ok(());
+    }
+    let min_h = if compact { MINI_COMPACT_HEIGHT } else { 146.0 };
+    let height = if compact {
+        MINI_COMPACT_HEIGHT
+    } else if queue_open {
+        MINI_QUEUE_HEIGHT
+    } else {
+        MINI_FULL_HEIGHT
+    };
+    let window = WebviewWindowBuilder::new(app, "mini", WebviewUrl::App("mini.html".into()))
         .title("YM Beta — Мини-плеер")
-        .inner_size(380.0, 148.0)
-        .min_inner_size(340.0, 140.0)
+        .inner_size(392.0, height)
+        .min_inner_size(340.0, min_h)
         .resizable(false)
         .maximizable(false)
-        .always_on_top(true)
+        .minimizable(false)
+        .always_on_top(always_on_top)
         .transparent(false)
+        .visible(false)
         .build()
         .map_err(|error| format!("Не удалось открыть мини-плеер: {error}"))?;
+    if let Some((x, y)) = saved_pos {
+        let _ = window.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
+            x, y,
+        )));
+    }
+    let _ = window.show();
+    let _ = window.set_focus();
+    Ok(())
+}
+
+#[cfg(windows)]
+fn toggle_mini_player_inner(app: &AppHandle) -> Result<bool, String> {
+    if let Some(window) = app.get_webview_window("mini")
+        && window.is_visible().unwrap_or(false)
+    {
+        hide_mini_player_inner(app);
+        return Ok(false);
+    }
+    show_mini_player_inner(app)?;
     Ok(true)
 }
 
 #[tauri::command]
-fn toggle_mini_player(app: AppHandle) -> Result<bool, String> {
+async fn toggle_mini_player(app: AppHandle) -> Result<bool, String> {
     #[cfg(windows)]
     {
         toggle_mini_player_inner(&app)
@@ -494,7 +678,26 @@ fn toggle_mini_player(app: AppHandle) -> Result<bool, String> {
 }
 
 #[tauri::command]
-fn show_main_from_mini(app: AppHandle) {
+async fn close_mini_player(app: AppHandle) {
+    #[cfg(windows)]
+    hide_mini_player_inner(&app);
+    #[cfg(not(windows))]
+    let _ = app;
+}
+
+#[tauri::command]
+async fn get_mini_state(state: State<'_, AppState>) -> Result<MiniPlaybackSnapshot, String> {
+    let (reply, result) = tokio::sync::oneshot::channel();
+    state
+        .engine
+        .send(AppCommand::GetMiniState(reply))
+        .await
+        .map_err(|e| e.to_string())?;
+    result.await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn show_main_from_mini(app: AppHandle) {
     #[cfg(windows)]
     show_main_window(&app);
     #[cfg(not(windows))]
@@ -544,7 +747,7 @@ async fn open_oauth_window(app: AppHandle, state: State<'_, AppState>) -> Result
     let engine = state.engine.clone();
 
     WebviewWindowBuilder::new(&app, "oauth", WebviewUrl::External(auth_url))
-        .title("Авторизация Яндекс Музыка Beta")
+        .title("Авторизация — Sonata Beta")
         .incognito(true)
         .inner_size(520.0, 680.0)
         .transparent(false)
@@ -759,6 +962,250 @@ async fn create_playlist(
     edit_playlist(&state.engine, uid, PlaylistEdit::Create { title, public }).await
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct QueuePlaylistTrackRef {
+    id: String,
+    album_id: Option<String>,
+}
+
+#[tauri::command]
+async fn create_playlist_with_tracks(
+    state: State<'_, AppState>,
+    uid: u64,
+    title: String,
+    public: bool,
+    tracks: Vec<QueuePlaylistTrackRef>,
+) -> Result<PlaylistEditResult, String> {
+    let pairs = tracks.into_iter().map(|t| (t.id, t.album_id)).collect();
+    edit_playlist(
+        &state.engine,
+        uid,
+        PlaylistEdit::CreateWithTracks {
+            title,
+            public,
+            tracks: pairs,
+        },
+    )
+    .await
+}
+
+#[tauri::command]
+async fn deduplicate_playlist(
+    state: State<'_, AppState>,
+    uid: u64,
+    kind: u64,
+) -> Result<PlaylistEditResult, String> {
+    edit_playlist(&state.engine, uid, PlaylistEdit::Deduplicate { kind }).await
+}
+
+#[tauri::command]
+async fn rename_playlist(
+    state: State<'_, AppState>,
+    uid: u64,
+    kind: u64,
+    title: String,
+) -> Result<PlaylistEditResult, String> {
+    edit_playlist(&state.engine, uid, PlaylistEdit::Rename { kind, title }).await
+}
+
+#[tauri::command]
+async fn move_playlist_track(
+    state: State<'_, AppState>,
+    uid: u64,
+    kind: u64,
+    revision: u64,
+    from: usize,
+    to: usize,
+    track_id: String,
+) -> Result<PlaylistEditResult, String> {
+    edit_playlist(
+        &state.engine,
+        uid,
+        PlaylistEdit::MoveTrack {
+            kind,
+            revision,
+            from,
+            to,
+            track_id,
+        },
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PlaylistRemoveTrackRef {
+    index: usize,
+    track_id: String,
+}
+
+#[tauri::command]
+async fn add_tracks_to_playlist_batch(
+    state: State<'_, AppState>,
+    uid: u64,
+    kind: u64,
+    tracks: Vec<QueuePlaylistTrackRef>,
+) -> Result<PlaylistEditResult, String> {
+    let pairs = tracks.into_iter().map(|t| (t.id, t.album_id)).collect();
+    edit_playlist(
+        &state.engine,
+        uid,
+        PlaylistEdit::AddTracks {
+            kind,
+            tracks: pairs,
+        },
+    )
+    .await
+}
+
+#[tauri::command]
+async fn remove_playlist_tracks_batch(
+    state: State<'_, AppState>,
+    uid: u64,
+    kind: u64,
+    revision: u64,
+    items: Vec<PlaylistRemoveTrackRef>,
+) -> Result<PlaylistEditResult, String> {
+    let pairs = items.into_iter().map(|i| (i.index, i.track_id)).collect();
+    edit_playlist(
+        &state.engine,
+        uid,
+        PlaylistEdit::RemoveTracks {
+            kind,
+            revision,
+            items: pairs,
+        },
+    )
+    .await
+}
+
+#[tauri::command]
+async fn enqueue_tracks_next(state: State<'_, AppState>, tracks: Vec<Track>) -> Result<(), String> {
+    state
+        .engine
+        .send(AppCommand::EnqueueNextMany(tracks))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn export_playlist_file(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    title: String,
+    tracks: Vec<Track>,
+) -> Result<Option<String>, String> {
+    #[cfg(windows)]
+    {
+        let sanitized: String = title
+            .chars()
+            .map(|c| if matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c })
+            .collect();
+        let file_stem = if sanitized.trim().is_empty() {
+            "playlist".to_owned()
+        } else {
+            sanitized.trim().to_owned()
+        };
+        let (reply_path, path_rx) = tokio::sync::oneshot::channel();
+        window
+            .dialog()
+            .file()
+            .set_parent(&window)
+            .set_title("Экспорт плейлиста")
+            .set_file_name(format!("{file_stem}.m3u8"))
+            .add_filter("Плейлист M3U8 (*.m3u8)", &["m3u8"])
+            .add_filter("Текстовый список (*.txt)", &["txt"])
+            .save_file(move |dest| {
+                let _ = reply_path.send(dest);
+            });
+        let Some(dest) = path_rx.await.map_err(|e| e.to_string())? else {
+            return Ok(None);
+        };
+        let path = dest.into_path().map_err(|e| e.to_string())?;
+        let format = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|ext| ext.eq_ignore_ascii_case("txt"))
+            .map_or("m3u8", |_| "txt")
+            .to_owned();
+        let (reply_fmt, fmt_rx) = tokio::sync::oneshot::channel();
+        state
+            .engine
+            .send(AppCommand::FormatPlaylistExport {
+                title,
+                tracks,
+                format,
+                reply: reply_fmt,
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        let content = fmt_rx.await.map_err(|e| e.to_string())?;
+        let out_name = path.display().to_string();
+        tokio::task::spawn_blocking(move || fs::write(&path, content.as_bytes()))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("Не удалось записать файл: {e}"))?;
+        Ok(Some(out_name))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, state, title, tracks);
+        Err("Файловый экспорт поддерживается на Windows".into())
+    }
+}
+
+#[tauri::command]
+async fn import_playlist_file(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Option<PlaylistImportSummary>, String> {
+    #[cfg(windows)]
+    {
+        let (reply_file, file_rx) = tokio::sync::oneshot::channel();
+        window
+            .dialog()
+            .file()
+            .set_parent(&window)
+            .set_title("Импорт плейлиста (M3U8 / TXT)")
+            .add_filter("Плейлисты и списки", &["m3u8", "m3u", "txt"])
+            .pick_file(move |file| {
+                let _ = reply_file.send(file);
+            });
+        let Some(picked) = file_rx.await.map_err(|e| e.to_string())? else {
+            return Ok(None);
+        };
+        let path = picked.into_path().map_err(|e| e.to_string())?;
+        let title = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Импортированный плейлист")
+            .to_owned();
+        let raw = tokio::task::spawn_blocking(move || fs::read_to_string(&path))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("Не удалось прочитать файл: {e}"))?;
+        let (reply_import, import_rx) = tokio::sync::oneshot::channel();
+        state
+            .engine
+            .send(AppCommand::ImportPlaylistContent {
+                title,
+                raw,
+                reply: reply_import,
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        import_rx.await.map_err(|e| e.to_string())?.map(Some)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, state);
+        Err("Файловый импорт поддерживается на Windows".into())
+    }
+}
+
 #[tauri::command]
 async fn delete_playlist(
     state: State<'_, AppState>,
@@ -955,19 +1402,25 @@ async fn set_artist_liked(
 #[cfg(windows)]
 fn apply_close_action(app: &AppHandle, close_to_tray: bool) -> Result<(), String> {
     if !close_to_tray {
+        hide_mini_player_inner(app);
         app.exit(0);
         return Ok(());
     }
-    let window = app
-        .get_webview_window("main")
-        .ok_or("Главное окно недоступно")?;
-    app.state::<AppState>()
-        .window_active
-        .store(false, Ordering::Relaxed);
-    window.hide().map_err(|error| error.to_string())?;
-    let _ = window.emit("ym://wallpaper-visible", false);
-    let _ = window.emit("ym://window-active", false);
-    let engine = app.state::<AppState>().engine.clone();
+    let state = app.state::<AppState>();
+    state.hidden_to_tray.store(true, Ordering::Relaxed);
+    state.window_active.store(false, Ordering::Relaxed);
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.emit("ym://wallpaper-visible", false);
+        let _ = window.emit("ym://window-active", false);
+        // Zero-WebView mode: destroy main window so msedgewebview2.exe unloads from RAM.
+        window.destroy().map_err(|error| error.to_string())?;
+    }
+    if state.mini_on_tray_minimize.load(Ordering::Relaxed)
+        && let Err(error) = show_mini_player_inner(app)
+    {
+        warn!("не удалось открыть мини-плеер при сворачивании в трей: {error}");
+    }
+    let engine = state.engine.clone();
     tauri::async_runtime::spawn(async move {
         let _ = engine.send(AppCommand::SaveSession).await;
     });
@@ -1266,13 +1719,21 @@ async fn fetch_cover_data_url(
     local_path: Option<String>,
 ) -> Result<String, String> {
     if let Some(raw_path) = local_path.as_deref().filter(|s| !s.trim().is_empty()) {
-        if let Ok(offline) = get_offline_directory(state).await {
-            let covers_root = offline.path.join("covers");
-            let candidate = PathBuf::from(raw_path);
-            if let (Ok(root_canon), Ok(file_canon)) =
-                (fs::canonicalize(&covers_root), fs::canonicalize(&candidate))
-                && file_canon.starts_with(&root_canon)
-            {
+        let candidate = PathBuf::from(raw_path);
+        if let Ok(file_canon) = fs::canonicalize(&candidate) {
+            let mut allowed_roots = Vec::new();
+            if let Ok(offline) = get_offline_directory(state).await {
+                allowed_roots.push(offline.path.join("covers"));
+            }
+            if let Some(local_covers) = ym_core::AppSettings::local_covers_dir() {
+                allowed_roots.push(local_covers);
+            }
+            let allowed = allowed_roots.into_iter().any(|root| {
+                fs::canonicalize(&root)
+                    .map(|root_canon| file_canon.starts_with(&root_canon))
+                    .unwrap_or(false)
+            });
+            if allowed {
                 let encoded = tokio::task::spawn_blocking(move || {
                     fs::read(&file_canon)
                         .ok()
@@ -1409,12 +1870,14 @@ async fn seek_ms(state: State<'_, AppState>, position_ms: u64) -> Result<(), Str
 }
 
 #[tauri::command]
-async fn set_volume(state: State<'_, AppState>, volume: f32) -> Result<(), String> {
+async fn set_volume(app: AppHandle, state: State<'_, AppState>, volume: f32) -> Result<(), String> {
     state
         .engine
         .send(AppCommand::SetVolume(volume))
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    let _ = app.emit("ym://volume-changed", volume.clamp(0.0, 2.0));
+    Ok(())
 }
 
 #[tauri::command]
@@ -1549,6 +2012,557 @@ async fn set_quality(state: State<'_, AppState>, quality: AudioQuality) -> Resul
         .map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+async fn set_mini_on_tray_minimize(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    state
+        .mini_on_tray_minimize
+        .store(enabled, Ordering::Relaxed);
+    state
+        .engine
+        .send(AppCommand::SetMiniOnTrayMinimize(enabled))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_mini_compact_mode(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    compact: bool,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        state.mini_compact.store(compact, Ordering::Relaxed);
+        let queue_open = state.mini_queue_open.load(Ordering::Relaxed);
+        if let Some(window) = app.get_webview_window("mini") {
+            apply_mini_window_size(&window, compact, queue_open);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = app;
+    state
+        .engine
+        .send(AppCommand::SetMiniCompactMode(compact))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_mini_always_on_top(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        state.mini_always_on_top.store(enabled, Ordering::Relaxed);
+        if let Some(window) = app.get_webview_window("mini") {
+            let _ = window.set_always_on_top(enabled);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = app;
+    state
+        .engine
+        .send(AppCommand::SetMiniAlwaysOnTop(enabled))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_mini_queue_open(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    open: bool,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        state.mini_queue_open.store(open, Ordering::Relaxed);
+        let compact = state.mini_compact.load(Ordering::Relaxed);
+        if let Some(window) = app.get_webview_window("mini") {
+            apply_mini_window_size(&window, compact, open);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (app, state, open);
+    Ok(())
+}
+
+#[tauri::command]
+async fn set_liquid_glass_options(
+    state: State<'_, AppState>,
+    strength: u8,
+    opacity: u8,
+) -> Result<(), String> {
+    state
+        .engine
+        .send(AppCommand::SetLiquidGlassOptions { strength, opacity })
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_pitch_semitones(state: State<'_, AppState>, semitones: f32) -> Result<(), String> {
+    state
+        .engine
+        .send(AppCommand::SetPitchSemitones(semitones))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_skip_silence(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
+    state
+        .engine
+        .send(AppCommand::SetSkipSilence(enabled))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn bind_device_eq_preset(
+    state: State<'_, AppState>,
+    device_key: String,
+    preset_name: Option<String>,
+) -> Result<(), String> {
+    state
+        .engine
+        .send(AppCommand::BindDeviceEqPreset {
+            device_key,
+            preset_name,
+        })
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_builtin_eq_presets(state: State<'_, AppState>) -> Result<Vec<CustomEqPreset>, String> {
+    let (reply, result) = tokio::sync::oneshot::channel();
+    state
+        .engine
+        .send(AppCommand::GetBuiltinEqPresets(reply))
+        .await
+        .map_err(|e| e.to_string())?;
+    result.await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn list_local_file_entries(state: State<'_, AppState>) -> Result<Vec<LocalFileEntry>, String> {
+    let (reply, result) = tokio::sync::oneshot::channel();
+    state
+        .engine
+        .send(AppCommand::ListLocalFileEntries(reply))
+        .await
+        .map_err(|e| e.to_string())?;
+    result.await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn group_local_folders(state: State<'_, AppState>) -> Result<Vec<FolderGroupSummary>, String> {
+    let (reply, result) = tokio::sync::oneshot::channel();
+    state
+        .engine
+        .send(AppCommand::GroupLocalFolders(reply))
+        .await
+        .map_err(|e| e.to_string())?;
+    result.await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn parse_lrc_lyrics(state: State<'_, AppState>, raw: String) -> Result<ParsedLyrics, String> {
+    let (reply, result) = tokio::sync::oneshot::channel();
+    state
+        .engine
+        .send(AppCommand::ParseLrcLyrics { raw, reply })
+        .await
+        .map_err(|e| e.to_string())?;
+    result.await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn save_png_file(
+    window: tauri::WebviewWindow,
+    title: String,
+    bytes: Vec<u8>,
+) -> Result<Option<String>, String> {
+    #[cfg(windows)]
+    {
+        if bytes.is_empty() || bytes.len() > 24 * 1024 * 1024 || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return Err("Некорректный формат или размер PNG-изображения".into());
+        }
+        let sanitized: String = title
+            .chars()
+            .map(|c| {
+                if matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                    '_'
+                } else {
+                    c
+                }
+            })
+            .collect();
+        let file_stem = if sanitized.trim().is_empty() {
+            "quote".to_owned()
+        } else {
+            sanitized.trim().to_owned()
+        };
+        let (reply_path, path_rx) = tokio::sync::oneshot::channel();
+        window
+            .dialog()
+            .file()
+            .set_parent(&window)
+            .set_title("Сохранить карточку текста")
+            .set_file_name(format!("{file_stem}.png"))
+            .add_filter("Изображение PNG (*.png)", &["png"])
+            .save_file(move |dest| {
+                let _ = reply_path.send(dest);
+            });
+        let Some(dest) = path_rx.await.map_err(|e| e.to_string())? else {
+            return Ok(None);
+        };
+        let path = dest.into_path().map_err(|e| e.to_string())?;
+        let out_name = path.display().to_string();
+        tokio::task::spawn_blocking(move || fs::write(&path, &bytes))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("Не удалось записать PNG: {e}"))?;
+        Ok(Some(out_name))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, title, bytes);
+        Err("Сохранение PNG поддерживается на Windows".into())
+    }
+}
+
+#[tauri::command]
+async fn set_playback_speed(state: State<'_, AppState>, speed: f32) -> Result<(), String> {
+    state
+        .engine
+        .send(AppCommand::SetPlaybackSpeed(speed))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_liquid_glass(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
+    state
+        .engine
+        .send(AppCommand::SetLiquidGlass(enabled))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_ab_loop(
+    state: State<'_, AppState>,
+    start_ms: Option<u64>,
+    end_ms: Option<u64>,
+) -> Result<(), String> {
+    state
+        .engine
+        .send(AppCommand::SetAbLoop { start_ms, end_ms })
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn rank_palette_tracks(
+    state: State<'_, AppState>,
+    tracks: Vec<Track>,
+    query: String,
+    limit: usize,
+) -> Result<Vec<usize>, String> {
+    let (reply, result) = tokio::sync::oneshot::channel();
+    state
+        .engine
+        .send(AppCommand::RankPaletteTracks {
+            tracks,
+            query,
+            limit,
+            reply,
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    result.await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn quick_search_catalog(
+    state: State<'_, AppState>,
+    query: String,
+) -> Result<SearchResults, String> {
+    let (reply, result) = tokio::sync::oneshot::channel();
+    state
+        .engine
+        .send(AppCommand::QuickSearchCatalog { query, reply })
+        .await
+        .map_err(|e| e.to_string())?;
+    result.await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn export_settings_snapshot(state: State<'_, AppState>) -> Result<AppSettings, String> {
+    let (reply, result) = tokio::sync::oneshot::channel();
+    state
+        .engine
+        .send(AppCommand::ExportSettings(reply))
+        .await
+        .map_err(|e| e.to_string())?;
+    result.await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn import_settings_snapshot(
+    state: State<'_, AppState>,
+    snapshot: AppSettings,
+) -> Result<AppSettings, String> {
+    let (reply, result) = tokio::sync::oneshot::channel();
+    state
+        .engine
+        .send(AppCommand::ImportSettings { snapshot, reply })
+        .await
+        .map_err(|e| e.to_string())?;
+    result.await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn save_custom_eq_preset(
+    state: State<'_, AppState>,
+    preset: CustomEqPreset,
+) -> Result<(), String> {
+    state
+        .engine
+        .send(AppCommand::SaveCustomEqPreset(preset))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn delete_custom_eq_preset(state: State<'_, AppState>, name: String) -> Result<(), String> {
+    state
+        .engine
+        .send(AppCommand::DeleteCustomEqPreset(name))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn add_track_bookmark(
+    state: State<'_, AppState>,
+    track_id: String,
+    position_ms: u64,
+    label: String,
+) -> Result<Vec<TrackBookmark>, String> {
+    let (reply, result) = tokio::sync::oneshot::channel();
+    state
+        .engine
+        .send(AppCommand::AddTrackBookmark {
+            track_id,
+            position_ms,
+            label,
+            reply,
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    result.await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn remove_track_bookmark(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Vec<TrackBookmark>, String> {
+    let (reply, result) = tokio::sync::oneshot::channel();
+    state
+        .engine
+        .send(AppCommand::RemoveTrackBookmark { id, reply })
+        .await
+        .map_err(|e| e.to_string())?;
+    result.await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn record_search_history(state: State<'_, AppState>, query: String) -> Result<(), String> {
+    state
+        .engine
+        .send(AppCommand::RecordSearchHistory(query))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn clear_search_history(state: State<'_, AppState>) -> Result<(), String> {
+    state
+        .engine
+        .send(AppCommand::ClearSearchHistory)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn query_liked_tracks(
+    state: State<'_, AppState>,
+    tracks: Vec<Track>,
+    mode: LikedFilterMode,
+    sort: LikedSortMode,
+    query: String,
+) -> Result<Vec<usize>, String> {
+    let (reply, result) = tokio::sync::oneshot::channel();
+    state
+        .engine
+        .send(AppCommand::QueryLikedTracks {
+            tracks,
+            mode,
+            sort,
+            query,
+            reply,
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    result.await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn filter_track_list(
+    state: State<'_, AppState>,
+    tracks: Vec<Track>,
+    query: String,
+) -> Result<Vec<usize>, String> {
+    let (reply, result) = tokio::sync::oneshot::channel();
+    state
+        .engine
+        .send(AppCommand::FilterTrackList {
+            tracks,
+            query,
+            reply,
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    result.await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_scrobbler_settings(
+    state: State<'_, AppState>,
+    scrobbler: ScrobblerSettings,
+) -> Result<(), String> {
+    let (reply, result) = tokio::sync::oneshot::channel();
+    state
+        .engine
+        .send(AppCommand::SetScrobblerSettings { scrobbler, reply })
+        .await
+        .map_err(|e| e.to_string())?;
+    result.await.map_err(|e| e.to_string())?
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LastfmAuthSession {
+    session_key: String,
+    username: String,
+}
+
+#[tauri::command]
+async fn lastfm_begin_auth(app: AppHandle, api_key: String) -> Result<String, String> {
+    let (token, auth_url) = lastfm_request_auth_token(&api_key).await?;
+    app.opener()
+        .open_url(&auth_url, None::<&str>)
+        .map_err(|err| format!("Не удалось открыть страницу Last.fm: {err}"))?;
+    Ok(token)
+}
+
+#[tauri::command]
+async fn lastfm_finish_auth(
+    api_key: String,
+    api_secret: String,
+    token: String,
+) -> Result<LastfmAuthSession, String> {
+    let (session_key, username) = lastfm_exchange_session(&api_key, &api_secret, &token).await?;
+    Ok(LastfmAuthSession {
+        session_key,
+        username,
+    })
+}
+
+#[tauri::command]
+async fn list_local_files(state: State<'_, AppState>) -> Result<Vec<Track>, String> {
+    let (reply, result) = tokio::sync::oneshot::channel();
+    state
+        .engine
+        .send(AppCommand::ListLocalFiles(reply))
+        .await
+        .map_err(|e| e.to_string())?;
+    result.await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn pick_and_add_local_files(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Option<Vec<Track>>, String> {
+    #[cfg(windows)]
+    {
+        let (reply_files, files_rx) = tokio::sync::oneshot::channel();
+        window
+            .dialog()
+            .file()
+            .set_parent(&window)
+            .set_title("Добавить аудиофайлы с компьютера")
+            .add_filter(
+                "Аудиофайлы (MP3, FLAC, M4A, AAC)",
+                &["mp3", "flac", "m4a", "aac", "mp4"],
+            )
+            .pick_files(move |files| {
+                let _ = reply_files.send(files);
+            });
+        let Some(files) = files_rx.await.map_err(|e| e.to_string())? else {
+            return Ok(None);
+        };
+        let paths: Vec<PathBuf> = files
+            .into_iter()
+            .filter_map(|fp| fp.into_path().ok())
+            .collect();
+        if paths.is_empty() {
+            return Ok(None);
+        }
+        let (reply, result) = tokio::sync::oneshot::channel();
+        state
+            .engine
+            .send(AppCommand::AddLocalFiles { paths, reply })
+            .await
+            .map_err(|e| e.to_string())?;
+        result.await.map_err(|e| e.to_string())?.map(Some)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, state);
+        Err("Добавление локальных файлов поддерживается только в версии для Windows".into())
+    }
+}
+
+#[tauri::command]
+async fn remove_local_file(state: State<'_, AppState>, track_id: String) -> Result<Vec<Track>, String> {
+    let (reply, result) = tokio::sync::oneshot::channel();
+    state
+        .engine
+        .send(AppCommand::RemoveLocalFile { track_id, reply })
+        .await
+        .map_err(|e| e.to_string())?;
+    result.await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn clear_local_files(state: State<'_, AppState>) -> Result<Vec<Track>, String> {
+    let (reply, result) = tokio::sync::oneshot::channel();
+    state
+        .engine
+        .send(AppCommand::ClearLocalFiles(reply))
+        .await
+        .map_err(|e| e.to_string())?;
+    result.await.map_err(|e| e.to_string())
+}
+
 #[cfg(windows)]
 #[tauri::command]
 fn get_autostart_enabled(app: AppHandle) -> Result<bool, String> {
@@ -1583,7 +2597,7 @@ fn init_smtc(app: &AppHandle, engine: EngineHandle) -> Option<MediaControls> {
 
     let config = PlatformConfig {
         dbus_name: "ym_desktop",
-        display_name: "Яндекс Музыка",
+        display_name: "Sonata Beta",
         hwnd,
     };
 
@@ -1822,6 +2836,10 @@ fn spawn_ui_bridge(
         #[cfg(windows)]
         let mut last_bg_position_emit: Option<Instant> = None;
         #[cfg(windows)]
+        let mut last_spectrum_emit: Option<Instant> = None;
+        #[cfg(windows)]
+        const SPECTRUM_EMIT_INTERVAL: Duration = Duration::from_millis(50);
+        #[cfg(windows)]
         let mut tray_track_id: Option<String> = None;
 
         loop {
@@ -1868,7 +2886,30 @@ fn spawn_ui_bridge(
                         .await;
                     UiPayload::SignedOut
                 }
-                EngineEvent::SettingsUpdated(settings) => UiPayload::SettingsUpdated { settings },
+                EngineEvent::SettingsUpdated(settings) => {
+                    #[cfg(windows)]
+                    {
+                        let state = app.state::<AppState>();
+                        state
+                            .mini_on_tray_minimize
+                            .store(settings.mini_on_tray_minimize, Ordering::Relaxed);
+                        let prev_compact =
+                            state.mini_compact.swap(settings.mini_compact, Ordering::Relaxed);
+                        let prev_on_top = state
+                            .mini_always_on_top
+                            .swap(settings.mini_always_on_top, Ordering::Relaxed);
+                        let queue_open = state.mini_queue_open.load(Ordering::Relaxed);
+                        if let Some(window) = app.get_webview_window("mini") {
+                            if prev_compact != settings.mini_compact {
+                                apply_mini_window_size(&window, settings.mini_compact, queue_open);
+                            }
+                            if prev_on_top != settings.mini_always_on_top {
+                                let _ = window.set_always_on_top(settings.mini_always_on_top);
+                            }
+                        }
+                    }
+                    UiPayload::SettingsUpdated { settings }
+                }
                 EngineEvent::AudioCacheStatus(status) => UiPayload::AudioCacheStatus { status },
                 EngineEvent::OfflineDownloadProgress {
                     uid,
@@ -1890,8 +2931,17 @@ fn spawn_ui_bridge(
                 },
                 EngineEvent::WaveSpectrum(spectrum) => {
                     #[cfg(windows)]
-                    if !app.state::<AppState>().window_active.load(Ordering::Relaxed) {
-                        continue;
+                    {
+                        if !app.state::<AppState>().window_active.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        let now = Instant::now();
+                        if last_spectrum_emit.is_some_and(|prev| {
+                            now.saturating_duration_since(prev) < SPECTRUM_EMIT_INTERVAL
+                        }) {
+                            continue;
+                        }
+                        last_spectrum_emit = Some(now);
                     }
                     UiPayload::WaveSpectrum { spectrum }
                 }
@@ -2000,9 +3050,17 @@ fn spawn_ui_bridge(
                 EngineEvent::PlaylistTracksChanged { uid, kind } => {
                     UiPayload::PlaylistTracksChanged { uid, kind }
                 }
-                EngineEvent::LyricsLoaded { track_id, lyrics } => {
-                    UiPayload::LyricsLoaded { track_id, lyrics }
-                }
+                EngineEvent::LyricsLoaded {
+                    track_id,
+                    lyrics,
+                    parsed,
+                    plus_required,
+                } => UiPayload::LyricsLoaded {
+                    track_id,
+                    lyrics,
+                    parsed,
+                    plus_required,
+                },
                 EngineEvent::PlaybackState {
                     track,
                     track_liked,
@@ -2053,6 +3111,7 @@ fn spawn_ui_bridge(
                     let _ = track_liked;
                     UiPayload::PlaybackState {
                         track,
+                        track_liked,
                         next_track,
                         position_ms: position.as_millis() as u64,
                         phase,
@@ -2062,11 +3121,18 @@ fn spawn_ui_bridge(
                 EngineEvent::PlaybackOptions { repeat, shuffle } => {
                     UiPayload::PlaybackOptions { repeat, shuffle }
                 }
+                EngineEvent::AbLoopUpdated { start_ms, end_ms } => {
+                    UiPayload::AbLoopUpdated { start_ms, end_ms }
+                }
                 EngineEvent::PlaybackPosition(position) => {
                     #[cfg(windows)]
                     {
                         update_smtc_position(&smtc, &mut smtc_sync, position);
-                        if !app.state::<AppState>().window_active.load(Ordering::Relaxed) {
+                        let main_active = app.state::<AppState>().window_active.load(Ordering::Relaxed);
+                        let mini_visible = app
+                            .get_webview_window("mini")
+                            .is_some_and(|w| w.is_visible().unwrap_or(false));
+                        if !main_active && !mini_visible {
                             let now = Instant::now();
                             if last_bg_position_emit.is_some_and(|prev| {
                                 now.saturating_duration_since(prev) < BG_POSITION_INTERVAL
@@ -2086,6 +3152,7 @@ fn spawn_ui_bridge(
                         position_ms: position.as_millis() as u64,
                     }
                 }
+                EngineEvent::LocalFilesUpdated(tracks) => UiPayload::LocalFilesUpdated { tracks },
                 EngineEvent::Info(message) => UiPayload::Info { message },
                 EngineEvent::Error(message) => UiPayload::Error { message },
             };
@@ -2262,6 +3329,14 @@ pub async fn run_app() -> anyhow::Result<()> {
             let close_action = settings
                 .close_action_asked
                 .then_some(settings.close_to_tray);
+            #[cfg(windows)]
+            let mini_position = settings.mini_window_position;
+            #[cfg(windows)]
+            let mini_on_tray_minimize = settings.mini_on_tray_minimize;
+            #[cfg(windows)]
+            let mini_compact = settings.mini_compact;
+            #[cfg(windows)]
+            let mini_always_on_top = settings.mini_always_on_top;
             let engine = spawn_engine(settings)?;
             #[cfg(windows)]
             let smtc = Arc::new(Mutex::new(None));
@@ -2278,6 +3353,18 @@ pub async fn run_app() -> anyhow::Result<()> {
                 shutdown_finished: AtomicBool::new(false),
                 #[cfg(windows)]
                 window_active: AtomicBool::new(!autostart::launched_minimized()),
+                #[cfg(windows)]
+                hidden_to_tray: AtomicBool::new(false),
+                #[cfg(windows)]
+                mini_position: Mutex::new(mini_position),
+                #[cfg(windows)]
+                mini_on_tray_minimize: AtomicBool::new(mini_on_tray_minimize),
+                #[cfg(windows)]
+                mini_compact: AtomicBool::new(mini_compact),
+                #[cfg(windows)]
+                mini_always_on_top: AtomicBool::new(mini_always_on_top),
+                #[cfg(windows)]
+                mini_queue_open: AtomicBool::new(false),
             });
             app.manage(wallpaper::WallpaperStore::open(data_dir.clone()));
             app.manage(Arc::new(interface_font::FontStore::open(data_dir)));
@@ -2292,15 +3379,16 @@ pub async fn run_app() -> anyhow::Result<()> {
                     *guard = controls;
                 }
                 spawn_ui_bridge(app.handle().clone(), smtc.clone(), rx, engine.clone());
-                if autostart::launched_minimized()
-                    && let Some(window) = app.get_webview_window("main")
-                {
+                if autostart::launched_minimized() {
+                    app.state::<AppState>()
+                        .hidden_to_tray
+                        .store(true, Ordering::Relaxed);
                     app.state::<AppState>()
                         .window_active
                         .store(false, Ordering::Relaxed);
-                    let _ = window.hide();
-                    let _ = window.emit("ym://wallpaper-visible", false);
-                    let _ = window.emit("ym://window-active", false);
+                } else {
+                    // Build initial window via WebviewWindowBuilder so low-overhead browser args apply from cold start.
+                    show_main_window(app.handle());
                 }
             }
             #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -2310,6 +3398,56 @@ pub async fn run_app() -> anyhow::Result<()> {
 
     #[cfg(windows)]
     let builder = builder.on_window_event(|window, event| {
+        if window.label() == "mini" {
+            if let tauri::WindowEvent::Moved(pos) = event
+                && window.is_visible().unwrap_or(false)
+                && !window.is_minimized().unwrap_or(false)
+                && is_mini_pos_visible_on_monitor(window.app_handle(), pos.x, pos.y)
+                && let Ok(mut guard) = window.state::<AppState>().mini_position.lock()
+            {
+                *guard = Some((pos.x, pos.y));
+            }
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event
+                && !window.state::<AppState>().exiting.load(Ordering::Relaxed)
+            {
+                api.prevent_close();
+                save_mini_position_from_window(window);
+                let _ = window.hide();
+            }
+        }
+        if window.label() == "main"
+            && let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event
+        {
+            let audio_paths: Vec<PathBuf> = paths
+                .iter()
+                .filter(|path| is_supported_audio_path(path))
+                .cloned()
+                .collect();
+            if audio_paths.is_empty() {
+                let _ = window.emit(
+                    "ym://local-files-drop-empty",
+                    "Поддерживаются аудиофайлы MP3, FLAC, M4A и AAC",
+                );
+            } else {
+                let engine = window.state::<AppState>().engine.clone();
+                let app = window.app_handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let count = audio_paths.len();
+                    let (reply, result) = tokio::sync::oneshot::channel();
+                    if engine
+                        .send(AppCommand::AddLocalFiles {
+                            paths: audio_paths,
+                            reply,
+                        })
+                        .await
+                        .is_ok()
+                        && let Ok(Ok(_)) = result.await
+                    {
+                        let _ = app.emit("ym://local-files-dropped", count);
+                    }
+                });
+            }
+        }
         if window.label() == "main"
             && matches!(
                 event,
@@ -2358,6 +3496,15 @@ pub async fn run_app() -> anyhow::Result<()> {
             load_playlist,
             add_to_playlist,
             create_playlist,
+            create_playlist_with_tracks,
+            deduplicate_playlist,
+            rename_playlist,
+            move_playlist_track,
+            add_tracks_to_playlist_batch,
+            remove_playlist_tracks_batch,
+            enqueue_tracks_next,
+            export_playlist_file,
+            import_playlist_file,
             delete_playlist,
             remove_playlist_track,
             load_album,
@@ -2429,9 +3576,47 @@ pub async fn run_app() -> anyhow::Result<()> {
             read_app_logs,
             clear_app_logs,
             toggle_mini_player,
+            close_mini_player,
+            get_mini_state,
             show_main_from_mini,
             toggle_current_track_like,
             open_releases_page,
+            check_for_updates,
+            set_mini_on_tray_minimize,
+            set_mini_compact_mode,
+            set_mini_always_on_top,
+            set_mini_queue_open,
+            set_liquid_glass,
+            set_liquid_glass_options,
+            set_playback_speed,
+            set_pitch_semitones,
+            set_skip_silence,
+            bind_device_eq_preset,
+            get_builtin_eq_presets,
+            list_local_file_entries,
+            group_local_folders,
+            parse_lrc_lyrics,
+            save_png_file,
+            set_ab_loop,
+            rank_palette_tracks,
+            quick_search_catalog,
+            export_settings_snapshot,
+            import_settings_snapshot,
+            save_custom_eq_preset,
+            delete_custom_eq_preset,
+            add_track_bookmark,
+            remove_track_bookmark,
+            record_search_history,
+            clear_search_history,
+            query_liked_tracks,
+            filter_track_list,
+            set_scrobbler_settings,
+            lastfm_begin_auth,
+            lastfm_finish_auth,
+            list_local_files,
+            pick_and_add_local_files,
+            remove_local_file,
+            clear_local_files,
         ])
         .build(tauri::generate_context!())?
         .run(move |app_handle, event| {
@@ -2440,8 +3625,18 @@ pub async fn run_app() -> anyhow::Result<()> {
                 if state.shutdown_finished.load(Ordering::Relaxed) {
                     return;
                 }
+                #[cfg(windows)]
+                if code.is_none()
+                    && state.hidden_to_tray.load(Ordering::Relaxed)
+                    && !state.exiting.load(Ordering::Relaxed)
+                {
+                    api.prevent_exit();
+                    return;
+                }
                 api.prevent_exit();
                 if !state.exiting.swap(true, Ordering::Relaxed) {
+                    #[cfg(windows)]
+                    hide_mini_player_inner(app_handle);
                     let engine = state.engine.clone();
                     let app = app_handle.clone();
                     tauri::async_runtime::spawn(async move {

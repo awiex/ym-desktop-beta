@@ -42,6 +42,154 @@ where
     deserializer.deserialize_any(IdVisitor)
 }
 
+/// Десериализует строку из `string` или `null` (в `null` даёт пустую строку).
+fn de_null_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct NullStrVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for NullStrVisitor {
+        type Value = String;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("строка или null")
+        }
+
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(v.to_owned())
+        }
+
+        fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+            Ok(v)
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(String::new())
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(String::new())
+        }
+    }
+
+    deserializer.deserialize_any(NullStrVisitor)
+}
+
+/// Десериализует `covers` исполнителя из массива, одиночного объекта или `null`.
+fn de_artist_covers<'de, D>(deserializer: D) -> Result<Vec<ArtistCover>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct CoversVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for CoversVisitor {
+        type Value = Vec<ArtistCover>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("массив обложек, объект обложки или null")
+        }
+
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(vec![ArtistCover {
+                uri: (!v.trim().is_empty()).then(|| v.to_owned()),
+            }])
+        }
+
+        fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+            self.visit_str(&v)
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let mut out = Vec::new();
+            while let Some(item) = seq.next_element::<Option<ArtistCover>>()? {
+                if let Some(cover) = item {
+                    out.push(cover);
+                }
+            }
+            Ok(out)
+        }
+
+        fn visit_map<M>(self, map: M) -> Result<Self::Value, M::Error>
+        where
+            M: serde::de::MapAccess<'de>,
+        {
+            let cover =
+                ArtistCover::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+            Ok(vec![cover])
+        }
+    }
+
+    deserializer.deserialize_any(CoversVisitor)
+}
+
+/// Десериализует одиночное поле `cover`, игнорируя `null` и нестандартный массив.
+fn de_opt_artist_cover<'de, D>(deserializer: D) -> Result<Option<ArtistCover>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct OptCoverVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for OptCoverVisitor {
+        type Value = Option<ArtistCover>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("объект обложки, массив или null")
+        }
+
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok((!v.trim().is_empty()).then(|| ArtistCover {
+                uri: Some(v.to_owned()),
+            }))
+        }
+
+        fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+            self.visit_str(&v)
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let mut first = None;
+            while let Some(item) = seq.next_element::<Option<ArtistCover>>()? {
+                if first.is_none() {
+                    first = item;
+                }
+            }
+            Ok(first)
+        }
+
+        fn visit_map<M>(self, map: M) -> Result<Self::Value, M::Error>
+        where
+            M: serde::de::MapAccess<'de>,
+        {
+            ArtistCover::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Some)
+        }
+    }
+
+    deserializer.deserialize_any(OptCoverVisitor)
+}
+
 /// Профиль пользователя из `GET /account/about`.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -62,10 +210,19 @@ pub struct AccountAbout {
 pub struct Artist {
     #[serde(deserialize_with = "de_id_string")]
     pub id: String,
+    #[serde(deserialize_with = "de_null_string")]
     pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "de_opt_artist_cover",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub cover: Option<ArtistCover>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "de_artist_covers",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub covers: Vec<ArtistCover>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub og_image: Option<String>,
@@ -140,10 +297,15 @@ pub struct Pager {
 pub struct SearchArtist {
     #[serde(deserialize_with = "de_id_string")]
     pub id: String,
+    #[serde(deserialize_with = "de_null_string")]
     pub name: String,
+    #[serde(deserialize_with = "de_opt_artist_cover")]
     pub cover: Option<ArtistCover>,
+    #[serde(deserialize_with = "de_artist_covers")]
     pub covers: Vec<ArtistCover>,
     pub og_image: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_liked: Option<bool>,
 }
 
 /// Лайкнутые альбомы пользователя и будущие релизы (пресейвы).

@@ -29,7 +29,11 @@
     ["R", "Режим повтора"],
     ["1 / 2 / 3 / 4", "Волна / Для вас / Коллекция / Скачанное"],
     ["Ctrl + K / F", "Фокус на поиске"],
+    ["Ctrl + P", "Палитра быстрых команд"],
+    ["Ctrl / Shift + клик", "Мультивыбор треков"],
+    ["Ctrl + A", "Выбрать все треки в списке"],
     ["Shift + M", "Открыть / скрыть мини-плеер"],
+    ["[ / ] / \\", "Петля A–B: точка A / B / сброс"],
     ["?", "Эта шпаргалка"],
   ];
 
@@ -73,16 +77,31 @@
     if (!hotkeysDialog.open) hotkeysDialog.showModal();
   }
 
+  function isBlockingDialogOpen() {
+    if (el.appShell?.classList.contains("hidden")) return true;
+    if (el.settingsModal?.open || el.playlistDialog?.open || el.logsModal?.open
+        || el.legalDialog?.open || el.windowCloseDialog?.open || el.clearOfflineDialog?.open
+        || !el.eqModal?.classList.contains("hidden")) return true;
+    const openDialogs = document.querySelectorAll("dialog[open]");
+    for (const dlg of openDialogs) {
+      if (dlg !== el.lyricsOverlay && dlg !== hotkeysDialog) return true;
+    }
+    return false;
+  }
+
   if (!mobileApp) {
     window.addEventListener("keydown", (event) => {
-      if (event.ctrlKey || event.altKey || event.metaKey) return;
+      if (event.isComposing || event.ctrlKey || event.altKey || event.metaKey) return;
       if (bridge.isEditableTarget?.(event.target)) return;
+      if (isBlockingDialogOpen()) return;
 
       if (event.key === "?") {
         event.preventDefault();
-        openHotkeysDialog();
+        if (hotkeysDialog?.open) hotkeysDialog.close();
+        else openHotkeysDialog();
         return;
       }
+      if (hotkeysDialog?.open) return;
       if (event.shiftKey && event.code === "KeyM") {
         event.preventDefault();
         invoke("toggle_mini_player").catch((err) => bridge.showError?.(err));
@@ -100,7 +119,7 @@
       switch (event.code) {
         case "ArrowUp":
         case "ArrowDown": {
-          if (!el.volumeSlider) return;
+          if (!el.volumeSlider || event.target?.closest("input, select")) return;
           event.preventDefault();
           const cur = Number(el.volumeSlider.value) || 0;
           const next = Math.max(0, Math.min(100, cur + (event.code === "ArrowUp" ? 5 : -5)));
@@ -122,19 +141,41 @@
           event.preventDefault();
           el.btnRepeat?.click();
           break;
+        case "BracketLeft":
+          if (state.currentTrack?.id) {
+            event.preventDefault();
+            bridge.setAbPointA?.();
+          }
+          break;
+        case "BracketRight":
+          if (state.currentTrack?.id) {
+            event.preventDefault();
+            bridge.setAbPointB?.();
+          }
+          break;
+        case "Backslash":
+          if (state.currentTrack?.id) {
+            event.preventDefault();
+            bridge.clearAbLoop?.();
+          }
+          break;
         case "Digit1":
+          if (el.lyricsOverlay?.open) break;
           event.preventDefault();
           bridge.openScreen({ kind: "wave" });
           break;
         case "Digit2":
+          if (el.lyricsOverlay?.open) break;
           event.preventDefault();
           bridge.openScreen({ kind: "landing" });
           break;
         case "Digit3":
+          if (el.lyricsOverlay?.open) break;
           event.preventDefault();
           bridge.openScreen({ kind: "collection" });
           break;
         case "Digit4":
+          if (el.lyricsOverlay?.open) break;
           event.preventDefault();
           bridge.openScreen({ kind: "offline" });
           break;
@@ -142,111 +183,7 @@
     });
   }
 
-  // --- 3. Смещение синхронизации LRC (±0.5s) и кнопка «Копировать текст» ---
-  const OFFSETS_KEY = "ym_lyrics_offsets_v1";
-  const STEP_MS = 500;
-  const MAX_OFFSET_MS = 2000;
-
-  function readOffsets() {
-    try {
-      const parsed = JSON.parse(localStorage.getItem(OFFSETS_KEY) || "{}");
-      return parsed && typeof parsed === "object" ? parsed : {};
-    } catch {
-      return {};
-    }
-  }
-
-  function saveOffsets(map) {
-    try {
-      const keys = Object.keys(map);
-      if (keys.length > 200) {
-        for (const old of keys.slice(0, keys.length - 200)) delete map[old];
-      }
-      localStorage.setItem(OFFSETS_KEY, JSON.stringify(map));
-    } catch {
-      // Хранилище недоступно.
-    }
-  }
-
-  hooks.getLyricOffsetMs = (trackId) => {
-    if (!trackId) return 0;
-    const val = Number(readOffsets()[String(trackId)] || 0);
-    return Number.isFinite(val) ? Math.max(-MAX_OFFSET_MS, Math.min(MAX_OFFSET_MS, val)) : 0;
-  };
-
-  function buildLyricsToolsBar() {
-    const bar = document.createElement("div");
-    bar.className = "shared-lyrics-tools";
-
-    const minus = document.createElement("button");
-    minus.type = "button";
-    minus.className = "shared-lyrics-chip";
-    minus.textContent = "−0.5с";
-    minus.title = "Текст чуть позже";
-
-    const val = document.createElement("span");
-    val.className = "shared-lyrics-offset-val";
-
-    const plus = document.createElement("button");
-    plus.type = "button";
-    plus.className = "shared-lyrics-chip";
-    plus.textContent = "+0.5с";
-    plus.title = "Текст чуть раньше";
-
-    const copyBtn = document.createElement("button");
-    copyBtn.type = "button";
-    copyBtn.className = "shared-lyrics-chip";
-    copyBtn.textContent = "Копировать текст";
-
-    const refresh = () => {
-      const ms = hooks.getLyricOffsetMs(state.currentTrack?.id);
-      const sec = (ms / 1000).toFixed(1);
-      val.textContent = `${ms > 0 ? "+" : ""}${sec}с`;
-    };
-
-    const bump = (delta) => {
-      const id = state.currentTrack?.id;
-      if (!id) return;
-      const map = readOffsets();
-      const next = Math.max(-MAX_OFFSET_MS, Math.min(MAX_OFFSET_MS, hooks.getLyricOffsetMs(id) + delta));
-      if (next === 0) delete map[String(id)];
-      else map[String(id)] = next;
-      saveOffsets(map);
-      refresh();
-      bridge.syncActiveLyric?.(state.positionMs, true);
-    };
-
-    minus.onclick = () => bump(-STEP_MS);
-    plus.onclick = () => bump(STEP_MS);
-    copyBtn.onclick = () => {
-      const lines = (state.lyrics?.lines || []).map((l) => l.text).filter(Boolean);
-      if (!lines.length) {
-        bridge.showToast?.("Текст отсутствует", true);
-        return;
-      }
-      navigator.clipboard?.writeText(lines.join("\n"))
-        .then(() => bridge.showToast?.("Текст скопирован", true))
-        .catch(() => bridge.showError?.("Не удалось скопировать текст"));
-    };
-
-    bar.append(minus, val, plus, copyBtn);
-    bar._refreshOffset = refresh;
-    refresh();
-    return bar;
-  }
-
-  const desktopLyricsTools = buildLyricsToolsBar();
-  const mobileLyricsPane = document.getElementById("mobile-player-lyrics-pane");
-  const mobileLyricsTools = mobileLyricsPane ? buildLyricsToolsBar() : null;
-  if (el.lyricsOverlayCopy?.parentElement) {
-    el.lyricsOverlayCopy.before(desktopLyricsTools);
-  }
-  if (mobileLyricsPane && mobileLyricsTools) {
-    const footer = mobileLyricsPane.querySelector(".mobile-player-lyrics-footer");
-    if (footer) mobileLyricsPane.insertBefore(mobileLyricsTools, footer);
-  }
-
-  // --- 4. Локальный фильтр треков в плейлистах, альбомах, артистах и «Скачанном» ---
+  // --- 3. Локальный фильтр треков в плейлистах, альбомах, артистах и «Скачанном» ---
   const filterWrap = document.createElement("div");
   filterWrap.id = "shared-list-filter";
   filterWrap.className = "shared-list-filter hidden";
@@ -262,7 +199,19 @@
     el.tracksList.before(filterWrap);
   }
 
-  function applyLocalTrackFilter() {
+  hooks.getBrowseTrackFilterQuery = () => (filterWrap.classList.contains("hidden") ? "" : filterInput.value);
+  hooks.updateTrackFilterStatus = (visible, total, active) => {
+    filterCount.textContent = active ? `${visible} из ${total}` : "";
+  };
+  filterInput.addEventListener("input", () => {
+    if (bridge.refreshBrowseFilter) {
+      bridge.refreshBrowseFilter();
+      return;
+    }
+    if (bridge.renderTracks) {
+      bridge.renderTracks();
+      return;
+    }
     const q = filterInput.value.trim().toLocaleLowerCase();
     const rows = el.tracksList?.querySelectorAll(".track-row") || [];
     let visible = 0;
@@ -272,8 +221,7 @@
       if (match) visible++;
     }
     filterCount.textContent = q ? `${visible} из ${rows.length}` : "";
-  }
-  filterInput.addEventListener("input", applyLocalTrackFilter);
+  });
 
   // --- 5. Кнопки «Волна по артисту» и «Поделиться» на странице исполнителя ---
   const artistWaveBtn = document.createElement("button");
@@ -317,16 +265,18 @@
     const isArtist = kind === "artist" && Boolean(screen.artist?.id);
     artistWaveBtn.classList.toggle("hidden", !isArtist);
     artistShareBtn.classList.toggle("hidden", !isArtist);
-    desktopLyricsTools._refreshOffset?.();
-    mobileLyricsTools?._refreshOffset?.();
   };
 
   // --- 6. История поиска и фильтры результатов для ПК ---
   if (!mobileApp) {
     const SEARCH_KEY = "ym_mobile_search_history_v1";
     let desktopSearchFilter = "all";
+    let lastDesktopSearchQuery = "";
 
     const readHistory = () => {
+      if (Array.isArray(state.settings?.searchHistory)) {
+        return state.settings.searchHistory.filter((q) => typeof q === "string" && q.trim());
+      }
       try {
         const list = JSON.parse(localStorage.getItem(SEARCH_KEY) || "[]");
         return Array.isArray(list) ? list.filter((q) => typeof q === "string" && q.trim()) : [];
@@ -334,16 +284,35 @@
         return [];
       }
     };
-    const writeHistory = (list) => {
+    const writeHistoryLocal = (list) => {
+      const sliced = list.slice(0, 12);
+      if (state.settings) state.settings.searchHistory = sliced;
       try {
-        localStorage.setItem(SEARCH_KEY, JSON.stringify(list.slice(0, 10)));
+        localStorage.setItem(SEARCH_KEY, JSON.stringify(sliced));
       } catch {}
+      return sliced;
     };
     const saveQuery = (raw) => {
       const q = (raw || "").trim();
       if (q.length < 2) return;
       const lower = q.toLocaleLowerCase();
-      writeHistory([q, ...readHistory().filter((x) => x.toLocaleLowerCase() !== lower)]);
+      writeHistoryLocal([q, ...readHistory().filter((x) => x.toLocaleLowerCase() !== lower)]);
+      invoke("record_search_history", { query: q }).catch(() => {});
+    };
+    const clearAllHistory = () => {
+      writeHistoryLocal([]);
+      invoke("clear_search_history").catch(() => {});
+    };
+    const removeHistoryItem = (q) => {
+      const lower = q.toLocaleLowerCase();
+      const next = writeHistoryLocal(readHistory().filter((item) => item.toLocaleLowerCase() !== lower));
+      invoke("clear_search_history")
+        .then(async () => {
+          for (const item of [...next].reverse()) {
+            await invoke("record_search_history", { query: item });
+          }
+        })
+        .catch(() => {});
     };
 
     el.searchInput?.addEventListener("keydown", (e) => {
@@ -370,7 +339,7 @@
       clear.type = "button";
       clear.className = "btn-secondary";
       clear.textContent = "Очистить";
-      clear.onclick = () => { writeHistory([]); wrap.remove(); };
+      clear.onclick = () => { clearAllHistory(); wrap.remove(); };
       head.append(h3, clear);
       const chips = document.createElement("div");
       chips.className = "desktop-search-history-chips";
@@ -392,7 +361,7 @@
         del.setAttribute("aria-label", `Удалить «${q}»`);
         del.onclick = (e) => {
           e.stopPropagation();
-          writeHistory(readHistory().filter((item) => item.toLocaleLowerCase() !== q.toLocaleLowerCase()));
+          removeHistoryItem(q);
           chip.remove();
           if (!chips.childElementCount) wrap.remove();
         };
@@ -411,10 +380,16 @@
       el.searchPanel?.querySelectorAll(".desktop-search-filter-btn").forEach((btn) => {
         btn.setAttribute("aria-pressed", String(btn.dataset.filter === desktopSearchFilter));
       });
+      bridge.syncVirtualTrackListsIn?.(el.searchPanel);
     };
 
     hooks.afterSearchResults = (results) => {
       if (!el.searchPanel || !results) return;
+      const currentQuery = (state.lastSearchQuery || "").trim().toLocaleLowerCase();
+      if (currentQuery !== lastDesktopSearchQuery) {
+        desktopSearchFilter = "all";
+        lastDesktopSearchQuery = currentQuery;
+      }
       const map = { "Треки": "tracks", "Альбомы": "albums", "Исполнители": "artists", "Плейлисты": "playlists" };
       const present = [];
       let cur = null;
@@ -453,6 +428,21 @@
   }
 
   // --- 7. Экспорт/импорт настроек (JSON) и проверка обновлений ---
+  const STATIC_UI_PREF_KEYS = new Set([
+    "customThemeEnabled",
+    "customThemeColor",
+    "customThemeSwatch",
+    "replacePlayerColors",
+    "disableWaveAnimation",
+    "sidebarCollapsed",
+    "snowfallConfig",
+  ]);
+  const isPortablePreferenceKey = (key) => Boolean(
+    key
+    && key !== "ym.ui.mobileWallpaper.data"
+    && (key.startsWith("ym_") || key.startsWith("ym.ui.") || key.startsWith("ym.wave.") || STATIC_UI_PREF_KEYS.has(key)),
+  );
+
   const sysSection = document.getElementById("settings-system");
   if (sysSection && !document.getElementById("shared-backup-row")) {
     const group = document.createElement("div");
@@ -465,9 +455,9 @@
     backupRow.dataset.mobileRowGroup = "about";
     const backupInfo = document.createElement("div");
     const backupTitle = document.createElement("strong");
-    backupTitle.textContent = "Профиль настроек (JSON)";
+    backupTitle.textContent = "Полный бэкап настроек (JSON)";
     const backupDesc = document.createElement("p");
-    backupDesc.textContent = "Перенос темы, истории поиска, сдвигов текста и UI-параметров между ПК и телефоном.";
+    backupDesc.textContent = "Сохраняет тему, эквалайзер, параметры звука, скробблинг и UI-настройки перед переустановкой Windows.";
     backupInfo.append(backupTitle, backupDesc);
 
     const backupActions = document.createElement("div");
@@ -477,23 +467,34 @@
     exportBtn.type = "button";
     exportBtn.className = "btn-secondary";
     exportBtn.textContent = "Экспорт";
-    exportBtn.onclick = () => {
-      const data = {};
-      for (let i = 0; i < localStorage.length; i++) {
-        const key = localStorage.key(i);
-        if (key && key.startsWith("ym_")) {
-          data[key] = localStorage.getItem(key);
+    exportBtn.onclick = async () => {
+      exportBtn.disabled = true;
+      try {
+        const data = {};
+        for (let i = 0; i < localStorage.length; i++) {
+          const key = localStorage.key(i);
+          if (isPortablePreferenceKey(key)) {
+            data[key] = localStorage.getItem(key);
+          }
         }
+        const appSettings = await invoke("export_settings_snapshot").catch(() => null);
+        const payload = JSON.stringify({
+          format: "ym-beta-full-backup-v2",
+          exportedAt: new Date().toISOString(),
+          appSettings,
+          localStorage: data,
+        }, null, 2);
+        const blob = new Blob([payload], { type: "application/json" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = "ym-beta-backup.json";
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        bridge.showToast?.("Полный бэкап настроек экспортирован", true);
+      } finally {
+        exportBtn.disabled = false;
       }
-      const payload = JSON.stringify({ format: "ym-beta-settings-v1", exportedAt: new Date().toISOString(), localStorage: data }, null, 2);
-      const blob = new Blob([payload], { type: "application/json" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = "ym-beta-settings.json";
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
-      bridge.showToast?.("Настройки экспортированы", true);
     };
 
     const importInput = document.createElement("input");
@@ -506,17 +507,23 @@
       if (!file) return;
       try {
         const parsed = JSON.parse(await file.text());
-        if (parsed?.format !== "ym-beta-settings-v1" || typeof parsed.localStorage !== "object") {
+        const validFormat = parsed?.format === "ym-beta-full-backup-v2" || parsed?.format === "ym-beta-settings-v1";
+        if (!validFormat || typeof parsed.localStorage !== "object") {
           throw new Error("Неверный формат файла");
         }
         let applied = 0;
         for (const [k, v] of Object.entries(parsed.localStorage)) {
-          if (k.startsWith("ym_") && typeof v === "string") {
+          if (isPortablePreferenceKey(k) && typeof v === "string") {
             localStorage.setItem(k, v);
             applied++;
           }
         }
-        bridge.showToast?.(`Импортировано ${applied} параметров (перезапустите клиент)`, true);
+        if (parsed.appSettings && typeof parsed.appSettings === "object") {
+          await invoke("import_settings_snapshot", { snapshot: parsed.appSettings });
+          bridge.showToast?.(`Восстановлен полный бэкап (${applied} UI-параметров и настройки звука/клиента)`, true);
+        } else {
+          bridge.showToast?.(`Импортировано ${applied} параметров (перезапустите клиент)`, true);
+        }
       } catch (err) {
         bridge.showError?.(`Ошибка импорта: ${err?.message || err}`);
       }
@@ -532,9 +539,68 @@
     updateBtn.type = "button";
     updateBtn.className = "btn-secondary";
     updateBtn.textContent = "Обновления";
-    updateBtn.onclick = () => invoke("open_releases_page").catch(() => {
-      bridge.copyShareLink?.("https://github.com/awiex/ym-desktop-beta/releases/latest", "Ссылка на релизы скопирована");
-    });
+
+    let latestReleaseUrl = "";
+    function applyUpdateInfo(info, notifyWhenCurrent = false) {
+      if (!info) return;
+      if (info.hasUpdate) {
+        latestReleaseUrl = info.releaseUrl || "";
+        updateBtn.textContent = `Обновить до v${info.latestVersion}`;
+        updateBtn.classList.add("has-update-badge");
+        bridge.showToast?.(`Доступна новая версия v${info.latestVersion} (у вас v${info.currentVersion})`, true);
+      } else if (notifyWhenCurrent) {
+        bridge.showToast?.(`Установлена актуальная версия v${info.currentVersion}`, true);
+      }
+    }
+
+    const UPDATE_CHECK_KEY = "ym_last_update_check_v1";
+    const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
+
+    updateBtn.onclick = async () => {
+      if (latestReleaseUrl) {
+        invoke("open_releases_page").catch(() => {
+          bridge.copyShareLink?.(latestReleaseUrl, "Ссылка на релизы скопирована");
+        });
+        return;
+      }
+      const prevText = updateBtn.textContent;
+      updateBtn.disabled = true;
+      updateBtn.textContent = "Проверка…";
+      try {
+        try { localStorage.setItem(UPDATE_CHECK_KEY, String(Date.now())); } catch {}
+        const info = await invoke("check_for_updates");
+        if (info?.hasUpdate) {
+          applyUpdateInfo(info, false);
+          invoke("open_releases_page").catch(() => {});
+        } else {
+          updateBtn.textContent = prevText;
+          applyUpdateInfo(info, true);
+        }
+      } catch (err) {
+        updateBtn.textContent = prevText;
+        bridge.showToast?.(String(err || "Не удалось проверить обновления"), false);
+      } finally {
+        updateBtn.disabled = false;
+      }
+    };
+
+    if (!mobileApp) {
+      let shouldAutoCheck = true;
+      try {
+        const lastCheck = Number(localStorage.getItem(UPDATE_CHECK_KEY) || "0");
+        if (Number.isFinite(lastCheck) && lastCheck > 0 && Date.now() - lastCheck < UPDATE_CHECK_INTERVAL_MS) {
+          shouldAutoCheck = false;
+        }
+      } catch {}
+      if (shouldAutoCheck) {
+        setTimeout(() => {
+          try { localStorage.setItem(UPDATE_CHECK_KEY, String(Date.now())); } catch {}
+          invoke("check_for_updates")
+            .then((info) => applyUpdateInfo(info, false))
+            .catch(() => {});
+        }, 4200);
+      }
+    }
 
     backupActions.append(exportBtn, importBtn, updateBtn, importInput);
     backupRow.append(backupInfo, backupActions);

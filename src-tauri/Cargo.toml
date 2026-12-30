@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Yandex Music Desktop client for Windows"
+description = "Sonata Beta Desktop client for Windows"
 
 [[bin]]
 name = "ym-tauri-beta"

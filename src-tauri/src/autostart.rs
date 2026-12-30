@@ -140,11 +140,11 @@ mod tests {
     #[test]
     fn formats_quoted_command_with_minimized_flag() {
         let cmd = format_command(Path::new(
-            r"C:\Users\awiex\AppData\Local\Яндекс Музыка\ym-tauri.exe",
+            r"C:\Users\user\AppData\Local\Sonata Beta\ym-tauri.exe",
         ));
         assert_eq!(
             cmd,
-            r#""C:\Users\awiex\AppData\Local\Яндекс Музыка\ym-tauri.exe" --minimized"#
+            r#""C:\Users\user\AppData\Local\Sonata Beta\ym-tauri.exe" --minimized"#
         );
     }
 
@@ -152,9 +152,9 @@ mod tests {
     fn parses_quoted_and_unquoted_executable_paths() {
         assert_eq!(
             parse_command_executable(
-                r#""C:\Users\awiex\AppData\Local\Яндекс Музыка Beta\ym-tauri-beta.exe" --minimized"#
+                r#""C:\Users\user\AppData\Local\Sonata Beta\ym-tauri-beta.exe" --minimized"#
             ),
-            Some(r"C:\Users\awiex\AppData\Local\Яндекс Музыка Beta\ym-tauri-beta.exe")
+            Some(r"C:\Users\user\AppData\Local\Sonata Beta\ym-tauri-beta.exe")
         );
         assert_eq!(
             parse_command_executable(r"C:\Program Files\YM\ym-tauri.exe --minimized"),

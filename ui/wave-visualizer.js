@@ -277,6 +277,24 @@ class WaveVisualizer {
     this.audioAnalyserBlocked = false;
     this.audioZeroSince = 0;
 
+    // Reusable state/buffers for the "jellyfish" preset (lazy-allocated, freed on style switch).
+    this.jellyfishGlowCanvas = null;
+    this.jellyfishGlowCtx = null;
+    this.jellyfishMeshX = null;
+    this.jellyfishMeshY = null;
+    this.jellyfishWingX = null;
+    this.jellyfishWingY = null;
+    this.jellyfishCrests = null;
+    this.jellyfishCrestTone = null;
+    this.jellyfishCrestCount = 0;
+    this.jellyfishParticles = null;
+    this.jellyfishSprites = null;
+    this.jellyfishSpriteKey = "";
+    this.jellyfishCos = null;
+    this.jellyfishSin = null;
+    this.jellyfishMeshConfig = "";
+    this.advanceJellyfishParticles = false;
+
     this.drawFrame = this.drawFrame.bind(this);
     this.resizeObserver = new ResizeObserver((entries) => {
       const entry = entries[entries.length - 1];
@@ -345,14 +363,14 @@ class WaveVisualizer {
   }
 
   initRenderer() {
-    if (this.style === "webgl" && !this.webglLost) {
+    if ((this.style === "webgl" || this.style === "jellyfish") && !this.webglLost) {
       this.initWebglRenderer();
     }
     this.selectRenderer();
   }
 
   selectRenderer() {
-    if (this.style === "webgl" && !this.webglLost && this.initWebglRenderer()) {
+    if ((this.style === "webgl" || this.style === "jellyfish") && !this.webglLost && this.initWebglRenderer()) {
       this.gpu = this.hardwareRenderer;
       this.hardwareCanvas.classList.remove("hidden");
       this.fallbackCanvas?.classList.add("hidden");
@@ -579,7 +597,7 @@ class WaveVisualizer {
   setState({ visible, playing, reactive, reduced, desktop, style }) {
     const activeVisible = Boolean(visible) && !isWaveRenderSuspended();
     const profileChanged = desktop !== this.desktop;
-    const nextStyle = ["webgl", "2d", "minimal"].includes(style) ? style : this.style;
+    const nextStyle = ["webgl", "2d", "minimal", "jellyfish"].includes(style) ? style : this.style;
     const styleChanged = nextStyle !== this.style;
     const startedPlaying = !this.playing && playing;
     const refreshStill = reduced && (profileChanged || styleChanged || !this.reduced || !this.visible || this.playing !== playing);
@@ -589,7 +607,16 @@ class WaveVisualizer {
     this.reactive = reactive;
     this.reduced = reduced;
     if (styleChanged) {
+      if (this.style === "jellyfish" && nextStyle !== "jellyfish") {
+        this.releaseJellyfishResources();
+        this.hardwareRenderer?.releaseJellyfish?.();
+      }
+      if (this.ctx && this.fallbackCanvas) {
+        this.ctx.setTransform(1, 0, 0, 1, 0, 0);
+        this.ctx.clearRect(0, 0, this.fallbackCanvas.width, this.fallbackCanvas.height);
+      }
       this.style = nextStyle;
+      this.lastFrame = 0;
       this.selectRenderer();
     }
     if (profileChanged) this.resize();
@@ -645,13 +672,14 @@ class WaveVisualizer {
     this.frame = requestAnimationFrame(this.drawFrame);
 
     const activeMotion = this.playing || this.open > 0.04 || this.paletteBlend < 1;
-    const minInterval = this.style === "minimal"
-      ? (activeMotion ? 26 : 48)
-      : (activeMotion ? 14 : 32);
-    const elapsed = this.lastFrame ? now - this.lastFrame : 16;
+    // Soft 60 FPS cap for 120-144 Hz panels (~15ms) with remainder compensation; never miss 60 Hz VSync.
+    // Calm idle stays >= 30 FPS (<= 28ms); rAF stops completely when hidden, paused-off-view, or non-wave tab.
+    const minInterval = activeMotion ? 15 : 28;
+    const elapsed = this.lastFrame ? now - this.lastFrame : 16.67;
     if (this.lastFrame && elapsed < minInterval) return;
-    this.lastFrame = now;
-    const dt = Math.min(elapsed, 60) / 1000;
+    this.lastFrame = this.lastFrame ? now - (elapsed % minInterval) : now;
+    const dt = Math.min(elapsed, 50) / 1000;
+    this.lastDt = dt;
     const approach = (current, target, time) => current + (target - current) * (1 - Math.exp(-dt / time));
 
     // Resolve audio bands: Web Audio AnalyserNode (<audio>) -> Rust 20-120 Hz stream -> sine fallback.
@@ -742,7 +770,9 @@ class WaveVisualizer {
       }
     }
 
+    this.advanceJellyfishParticles = this.style === "jellyfish" && !this.gpu;
     this.paint();
+    this.advanceJellyfishParticles = false;
   }
 
   paint() {
@@ -752,7 +782,7 @@ class WaveVisualizer {
       if (this.ctx) this.paintMinimal();
       return;
     }
-    if (this.style === "webgl" && this.gpu && !this.webglLost) {
+    if ((this.style === "webgl" || this.style === "jellyfish") && this.gpu && !this.webglLost) {
       if (this.gpu.gl.isContextLost()) {
         this.webglLost = true;
         this.hardwareRenderer = null;
@@ -765,6 +795,7 @@ class WaveVisualizer {
       const beat = Math.max(0, this.pulse * 0.45 + this.pulseSpring * 0.65);
       try {
         this.gpu.paint(this.size, {
+          mode: this.style === "jellyfish" ? "jellyfish" : "silk",
           palette: this.palette,
           time: this.time,
           spin: this.spin,
@@ -773,6 +804,7 @@ class WaveVisualizer {
           bounce: this.pulseSpring,
           mid: this.mid,
           treble: this.treble,
+          playBloom: Math.max(0, this.playBloom),
           reduced: this.reduced,
           wallpaper: this.wallpaper,
           mobile: this.isMobileMode(),
@@ -782,6 +814,9 @@ class WaveVisualizer {
         return;
       } catch (error) {
         console.warn("WebGL wave paint failed, switching to 2D fallback:", error);
+        try {
+          this.hardwareRenderer?.destroy?.();
+        } catch (_) {}
         this.webglLost = true;
         this.hardwareRenderer = null;
         this.gpu = null;
@@ -843,7 +878,16 @@ class WaveVisualizer {
     const mobile = this.isMobileMode();
     let width;
     let height;
-    if (mobile) {
+    let dprScale = 1;
+    if (this.style === "jellyfish") {
+      const dpr = Math.min(window.devicePixelRatio || 1, mobile ? 1.5 : 2);
+      const area = Math.max(1, size.width * size.height);
+      dprScale = mobile
+        ? Math.max(0.75, Math.min(dpr, Math.sqrt(520000 / area)))
+        : Math.max(1, Math.min(dpr, Math.sqrt(2100000 / area)));
+      width = Math.max(1, Math.round(size.width * dprScale));
+      height = Math.max(1, Math.round(size.height * dprScale));
+    } else if (mobile) {
       width = Math.max(1, Math.round(size.width * 0.5));
       height = Math.max(1, Math.round(size.height * 0.5));
     } else {
@@ -855,6 +899,10 @@ class WaveVisualizer {
     if (canvas.width !== width || canvas.height !== height) {
       canvas.width = width;
       canvas.height = height;
+    }
+    if (this.style === "jellyfish") {
+      this.paintNeonJellyfish(width, height, dprScale);
+      return;
     }
     this.paintPlasmaJellyfish(width, height);
   }
@@ -1122,5 +1170,609 @@ class WaveVisualizer {
     if (!mobile && ctx.filter && ctx.filter !== "none") {
       ctx.filter = "none";
     }
+  }
+
+  releaseJellyfishResources() {
+    this.jellyfishParticles = null;
+    if (this.jellyfishSprites) {
+      for (let i = 0; i < this.jellyfishSprites.length; i += 1) {
+        const sprite = this.jellyfishSprites[i];
+        if (sprite) {
+          sprite.width = 0;
+          sprite.height = 0;
+        }
+      }
+      this.jellyfishSprites = null;
+    }
+    this.jellyfishSpriteKey = "";
+    this.jellyfishCos = null;
+    this.jellyfishSin = null;
+    this.jellyfishMeshX = null;
+    this.jellyfishMeshY = null;
+    this.jellyfishWingX = null;
+    this.jellyfishWingY = null;
+    this.jellyfishCrests = null;
+    this.jellyfishCrestTone = null;
+    this.jellyfishCrestCount = 0;
+    this.jellyfishMeshConfig = "";
+    if (this.jellyfishGlowCanvas) {
+      this.jellyfishGlowCanvas.width = 0;
+      this.jellyfishGlowCanvas.height = 0;
+      this.jellyfishGlowCanvas = null;
+      this.jellyfishGlowCtx = null;
+    }
+    if (this.glowCanvas) {
+      this.glowCanvas.width = 0;
+      this.glowCanvas.height = 0;
+      this.glowCanvas = null;
+      this.glowCtx = null;
+    }
+  }
+
+  destroy() {
+    if (this.frame !== null) {
+      cancelAnimationFrame(this.frame);
+      this.frame = null;
+    }
+    this.lastFrame = 0;
+    this.resizeObserver?.disconnect();
+    this.releaseJellyfishResources();
+    this.hardwareRenderer?.destroy?.();
+    this.hardwareRenderer = null;
+    this.gpu = null;
+  }
+
+  ensureJellyfishGlowBuffer(width, height) {
+    // Dedicated 1/5 offscreen buffer for soft filled nebula fog.
+    const scale = 0.2;
+    const targetW = Math.max(72, Math.min(440, Math.round(width * scale)));
+    const targetH = Math.max(56, Math.min(320, Math.round(height * scale)));
+    if (!this.jellyfishGlowCanvas) {
+      this.jellyfishGlowCanvas = document.createElement("canvas");
+      this.jellyfishGlowCtx = this.jellyfishGlowCanvas.getContext("2d", { alpha: true });
+    }
+    if (this.jellyfishGlowCanvas.width !== targetW || this.jellyfishGlowCanvas.height !== targetH) {
+      this.jellyfishGlowCanvas.width = targetW;
+      this.jellyfishGlowCanvas.height = targetH;
+    }
+    return {
+      canvas: this.jellyfishGlowCanvas,
+      ctx: this.jellyfishGlowCtx,
+      width: targetW,
+      height: targetH,
+    };
+  }
+
+  deriveJellyfishLayerPalette(palette) {
+    const c0 = palette[0];
+    const c1 = palette[1];
+    const c2 = palette[2];
+    const c3 = palette[3];
+    const [h0, s0, l0] = rgbToHslTuple(c0[0], c0[1], c0[2]);
+    const [h1, s1, l1] = rgbToHslTuple(c1[0], c1[1], c1[2]);
+    const [h2, s2, l2] = rgbToHslTuple(c2[0], c2[1], c2[2]);
+    const [h3, s3, l3] = rgbToHslTuple(c3[0], c3[1], c3[2]);
+
+    const hueDist = (a, b) => {
+      const d = Math.abs(a - b) % 360;
+      return d > 180 ? 360 - d : d;
+    };
+
+    // Smoothly enhance separation & luminosity if a track cover yields muted/monochrome colors,
+    // without snapping or overriding vibrant/default idle palettes.
+    const spread12 = Math.min(hueDist(h0, h2), hueDist(h1, h2));
+    const spread13 = Math.min(hueDist(h0, h3), hueDist(h1, h3), hueDist(h2, h3));
+    const monoB = clamp01((26 - spread12) / 26);
+    const monoC = clamp01((32 - spread13) / 32);
+
+    const famA = hslToRgbTuple(
+      h1 * 0.68 + h0 * 0.32,
+      Math.max(0.72, Math.min(0.95, Math.max(s0, s1) * 1.15)),
+      clamp01(0.49 + ((l0 + l1) * 0.5 - 0.5) * 0.28),
+    );
+    const famB = hslToRgbTuple(
+      h2 + 34 * monoB,
+      Math.max(0.74, Math.min(0.96, s2 * 1.18 + 0.08 * monoB)),
+      clamp01(0.51 + (l2 - 0.5) * 0.26),
+    );
+    const famCRaw = hslToRgbTuple(
+      h3 - 42 * monoC,
+      Math.max(0.72, Math.min(0.96, s3 * 1.14 + 0.10 * monoC)),
+      clamp01(0.60 + (l3 - 0.5) * 0.24),
+    );
+    const famC = mixRgbTuple(famCRaw, mixRgbTuple(famA, [255, 252, 214], 0.35), 0.14);
+    const deepHalo = hslToRgbTuple(
+      h0,
+      Math.max(0.66, Math.min(0.92, s0 * 1.12)),
+      clamp01(0.42 + (l0 - 0.5) * 0.20),
+    );
+
+    const hotA = mixRgbTuple(famA, [250, 255, 252], 0.56);
+    const hotB = mixRgbTuple(famB, [244, 255, 255], 0.58);
+    const hotC = mixRgbTuple(famC, [255, 253, 238], 0.64);
+    const goldSpark = mixRgbTuple(famC, [255, 252, 228], 0.52);
+
+    return { deepHalo, famA, famB, famC, hotA, hotB, hotC, goldSpark };
+  }
+
+  ensureJellyfishBuffers(steps, totalContours, wingSteps, wingLines, particleCount) {
+    const configKey = `${steps}|${totalContours}|${wingSteps}|${wingLines}`;
+    if (this.jellyfishMeshConfig !== configKey) {
+      this.jellyfishMeshConfig = configKey;
+      this.jellyfishCos = new Float32Array(steps);
+      this.jellyfishSin = new Float32Array(steps);
+      const stepAngle = (Math.PI * 2) / steps;
+      for (let i = 0; i < steps; i += 1) {
+        const a = i * stepAngle;
+        this.jellyfishCos[i] = Math.cos(a);
+        this.jellyfishSin[i] = Math.sin(a);
+      }
+      this.jellyfishMeshX = new Float32Array(totalContours * steps);
+      this.jellyfishMeshY = new Float32Array(totalContours * steps);
+      this.jellyfishWingX = new Float32Array(2 * wingLines * wingSteps);
+      this.jellyfishWingY = new Float32Array(2 * wingLines * wingSteps);
+    }
+
+    const totalCrestSlots = 192;
+    if (!this.jellyfishCrests || this.jellyfishCrests.length !== totalCrestSlots * 5) {
+      this.jellyfishCrests = new Float32Array(totalCrestSlots * 5); // nx, ny, dx, dy, prominence
+      this.jellyfishCrestTone = new Uint8Array(totalCrestSlots);
+    }
+
+    if (!this.jellyfishParticles || this.jellyfishParticles.count !== particleCount) {
+      const slot = new Uint16Array(particleCount);
+      const jTang = new Float32Array(particleCount);
+      const jNorm = new Float32Array(particleCount);
+      const maxDrift = new Float32Array(particleCount);
+      const phase = new Float32Array(particleCount);
+      const speed = new Float32Array(particleCount);
+      const size = new Float32Array(particleCount);
+      const life = new Float32Array(particleCount);
+      const tone = new Uint8Array(particleCount);
+
+      for (let i = 0; i < particleCount; i += 1) {
+        slot[i] = (i * 37) % totalCrestSlots;
+        jTang[i] = (((i * 0.754877) % 1) - 0.5) * 24; // +-12px tangential scatter
+        jNorm[i] = (((i * 0.465571) % 1) - 0.5) * 32; // +-16px radial scatter around outer folds
+        maxDrift[i] = 12 + ((i * 0.618034) % 1) * 10; // 12-22px gentle outward drift
+        size[i] = 0.6 + ((i * 0.573) % 1.0); // 0.6-1.6px crisp dust radius
+        speed[i] = 0.24 + ((i * 0.417) % 0.30);
+        const rTone = (i * 0.2718) % 1;
+        tone[i] = rTone < 0.35 ? 0 : (rTone < 0.68 ? 1 : (rTone < 0.88 ? 2 : 3));
+        life[i] = (i * 0.7319) % 1;
+        phase[i] = ((i * 0.5287) % 1) * Math.PI * 2;
+      }
+
+      this.jellyfishParticles = {
+        count: particleCount,
+        slot,
+        jTang,
+        jNorm,
+        maxDrift,
+        phase,
+        speed,
+        size,
+        life,
+        tone,
+      };
+    }
+  }
+
+  ensureJellyfishSprites(c0, c1, c2, c3) {
+    const colors = [c0, c1, c2, c3];
+    const key = colors.map((c) => `${Math.round(c[0])},${Math.round(c[1])},${Math.round(c[2])}`).join("|");
+    if (this.jellyfishSprites && this.jellyfishSpriteKey === key) {
+      return this.jellyfishSprites;
+    }
+    this.jellyfishSpriteKey = key;
+    if (!this.jellyfishSprites) {
+      this.jellyfishSprites = new Array(4);
+    }
+    const dim = 16;
+    const half = dim * 0.5;
+    for (let i = 0; i < 4; i += 1) {
+      let sprite = this.jellyfishSprites[i];
+      if (!sprite) {
+        sprite = document.createElement("canvas");
+        sprite.width = dim;
+        sprite.height = dim;
+        this.jellyfishSprites[i] = sprite;
+      }
+      const sCtx = sprite.getContext("2d");
+      sCtx.clearRect(0, 0, dim, dim);
+      const col = colors[i];
+      const hotCore = mixRgbTuple(col, [255, 255, 252], i === 3 ? 0.72 : 0.62);
+      const grad = sCtx.createRadialGradient(half, half, 0, half, half, half);
+      grad.addColorStop(0, "rgba(255,255,252,1)");
+      grad.addColorStop(0.24, rgbaColor(hotCore, 0.94));
+      grad.addColorStop(0.46, rgbaColor(col, 0.42));
+      grad.addColorStop(0.76, rgbaColor(col, 0.08));
+      grad.addColorStop(1, rgbaColor(col, 0));
+      sCtx.fillStyle = grad;
+      sCtx.fillRect(0, 0, dim, dim);
+    }
+    return this.jellyfishSprites;
+  }
+
+  traceSmoothClosedMesh(targetCtx, xs, ys, offset, count) {
+    const firstMidX = (xs[offset + count - 1] + xs[offset]) * 0.5;
+    const firstMidY = (ys[offset + count - 1] + ys[offset]) * 0.5;
+    targetCtx.beginPath();
+    targetCtx.moveTo(firstMidX, firstMidY);
+    for (let s = 0; s < count; s += 1) {
+      const cur = offset + s;
+      const next = offset + ((s + 1) % count);
+      targetCtx.quadraticCurveTo(
+        xs[cur],
+        ys[cur],
+        (xs[cur] + xs[next]) * 0.5,
+        (ys[cur] + ys[next]) * 0.5,
+      );
+    }
+    targetCtx.closePath();
+  }
+
+  traceSmoothOpenWing(targetCtx, xs, ys, offset, count) {
+    targetCtx.beginPath();
+    let prevX = xs[offset];
+    let prevY = ys[offset];
+    targetCtx.moveTo(prevX, prevY);
+    for (let s = 1; s < count; s += 1) {
+      const x = xs[offset + s];
+      const y = ys[offset + s];
+      targetCtx.quadraticCurveTo(prevX, prevY, (prevX + x) * 0.5, (prevY + y) * 0.5);
+      prevX = x;
+      prevY = y;
+    }
+    targetCtx.lineTo(prevX, prevY);
+  }
+
+  paintNeonJellyfish(width, height, dprScale = 1) {
+    const { ctx, palette, reduced } = this;
+    const mobile = this.isMobileMode();
+    const t = reduced ? 0 : this.time;
+    const spin = reduced ? 0 : this.spin;
+    const dt = reduced || !this.advanceJellyfishParticles ? 0 : Math.min(0.05, Math.max(0.004, this.lastDt || 0.016));
+    const open = clamp01(this.open);
+    const openEase = open * open * (3 - 2 * open);
+    const bassEnergy = Math.max(0, this.pulse * 0.55 + Math.max(0, this.pulseSpring) * 0.50);
+    const bloom = Math.max(0, this.playBloom);
+    const mid = this.mid;
+    const treble = this.treble;
+    const wallpaperFactor = this.wallpaper ? 0.78 : 1;
+
+    const layers = this.deriveJellyfishLayerPalette(palette);
+    const { deepHalo, famA, famB, famC, hotA, hotB, hotC, goldSpark } = layers;
+
+    const isMobilePortrait = !this.desktop && width < height;
+    const cx = width * 0.5 + (reduced ? 0 : Math.sin(t * 0.31) * width * 0.004);
+    const cy = height * (isMobilePortrait ? 0.38 : 0.50) + (reduced ? 0 : Math.cos(t * 0.27) * height * 0.004);
+    const minDim = Math.min(width, height);
+    const baseRadius = minDim * 0.22;
+    const maxOuterR = minDim * 0.34;
+    const breath = reduced ? 1 : (1 + 0.024 * Math.sin(t * 0.72) + 0.010 * Math.cos(t * 1.18));
+    const ringR = Math.min(
+      maxOuterR * 0.88,
+      baseRadius * breath * (1 + 0.075 * bassEnergy + 0.038 * openEase + 0.042 * bloom),
+    );
+    const lineScale = Math.max(1, dprScale);
+
+    const steps = mobile ? 96 : 128;
+    const mainContours = mobile ? 16 : 20;
+    const veilContours = mobile ? 5 : 6;
+    const totalContours = mainContours + veilContours;
+    const wingSteps = mobile ? 28 : 40;
+    const wingLines = mobile ? 10 : 12;
+    const particleCount = mobile ? 420 : 750;
+    this.ensureJellyfishBuffers(steps, totalContours, wingSteps, wingLines, particleCount);
+
+    const cosTab = this.jellyfishCos;
+    const sinTab = this.jellyfishSin;
+    const meshX = this.jellyfishMeshX;
+    const meshY = this.jellyfishMeshY;
+    const wingX = this.jellyfishWingX;
+    const wingY = this.jellyfishWingY;
+    const crests = this.jellyfishCrests;
+    const crestTone = this.jellyfishCrestTone;
+
+    const scaleX = isMobilePortrait ? 1.02 : 1.15;
+    const scaleY = 0.96;
+    const stepAngle = (Math.PI * 2) / steps;
+    const deformAmp = 0.135 + 0.045 * Math.min(1, mid + 0.35 * bassEnergy); // 12-18% organic deformation
+    const floorR = ringR * 0.52;
+    const floorSoft = ringR * 0.08;
+
+    // --- Stage 1: Unified organic wave field (main nested contours + delicate outer veil) ---
+    const rotAngle = spin * 0.10;
+    const rotCos = Math.cos(rotAngle);
+    const rotSin = Math.sin(rotAngle);
+
+    const p2 = t * 0.34 + 0.4;
+    const p3 = -t * 0.42 + 1.8;
+    const p4 = t * 0.52 + 3.1;
+    const p5 = -t * 0.64 + 0.9;
+
+    const sampleStride = Math.max(1, Math.floor(steps / 48));
+    let crestCursor = 0;
+
+    for (let c = 0; c < totalContours; c += 1) {
+      const isVeil = c >= mainContours;
+      const u = isVeil
+        ? (c - mainContours) / Math.max(1, veilContours - 1)
+        : c / Math.max(1, mainContours - 1);
+      const phaseShift = isVeil ? (0.42 + u * 0.28) : (u * 0.48);
+      const baseLayerR = isVeil
+        ? ringR * (0.94 + u * 0.26)
+        : ringR * (0.56 + u * 0.58);
+      const lineOffset = c * steps;
+      const captureCrests = !isVeil && c >= mainContours - 4;
+
+      for (let s = 0; s < steps; s += 1) {
+        const theta = s * stepAngle;
+        const th = theta + phaseShift;
+        const wave = 0.38 * Math.sin(2 * th + p2)
+          + 0.30 * Math.cos(3 * th + p3)
+          + 0.18 * Math.sin(4 * th + p4)
+          + 0.14 * Math.cos(5 * th + p5);
+
+        const rRaw = baseLayerR * (1 + deformAmp * wave);
+        const dFloor = rRaw - floorR;
+        const rFloored = floorR + 0.5 * (dFloor + Math.sqrt(dFloor * dFloor + floorSoft * floorSoft));
+        const rSafe = Math.min(maxOuterR, rFloored);
+
+        const lx = cosTab[s] * rSafe * scaleX;
+        const ly = sinTab[s] * rSafe * scaleY;
+        const px = cx + lx * rotCos - ly * rotSin;
+        const py = cy + lx * rotSin + ly * rotCos;
+        meshX[lineOffset + s] = px;
+        meshY[lineOffset + s] = py;
+
+        if (captureCrests && (s % sampleStride === 0) && crestCursor < 192) {
+          const cBase = crestCursor * 5;
+          const dx = px - cx;
+          const dy = py - cy;
+          const dist = Math.hypot(dx, dy) || 1;
+          const prom = clamp01((rSafe / Math.max(1, ringR) - 0.88) / 0.36);
+          crests[cBase] = dx;
+          crests[cBase + 1] = dy;
+          crests[cBase + 2] = dx / dist;
+          crests[cBase + 3] = dy / dist;
+          crests[cBase + 4] = prom;
+          crestTone[crestCursor] = (c + s) % 3;
+          crestCursor += 1;
+        }
+      }
+    }
+    this.jellyfishCrestCount = crestCursor;
+
+    // --- Stage 2: Weightless horizontal side wings (10-14 thin threads, Gaussian fade) ---
+    const halfW = width * 0.5;
+    const wingInnerX = Math.min(halfW * 0.48, ringR * 0.62);
+    const wingOuterX = halfW * 0.90;
+    const wingSpanX = Math.max(ringR * 0.20, wingOuterX - wingInnerX);
+    const wingAmp = ringR * (0.14 + 0.10 * mid + 0.04 * bassEnergy);
+
+    for (let sideIdx = 0; sideIdx < 2; sideIdx += 1) {
+      const side = sideIdx === 0 ? -1 : 1;
+      const sideBase = sideIdx * wingLines * wingSteps;
+
+      for (let k = 0; k < wingLines; k += 1) {
+        const v = wingLines > 1 ? (k / (wingLines - 1) - 0.5) : 0; // -0.5 .. 0.5
+        const lineOffset = sideBase + k * wingSteps;
+
+        for (let s = 0; s < wingSteps; s += 1) {
+          const frac = s / (wingSteps - 1);
+          const x = cx + side * (wingInnerX + frac * wingSpanX);
+          const gauss = Math.exp(-frac * frac * 3.8);
+          const env = Math.sin(Math.min(1, frac * 3.2) * Math.PI * 0.5) * gauss;
+          const fShifted = frac + v * 0.035;
+          const waveY = Math.sin(fShifted * 7.6 - t * 1.25 + sideIdx * 0.7)
+            + 0.35 * Math.cos(fShifted * 12.2 + t * 0.85 - sideIdx * 0.4);
+          const spreadY = v * ringR * 0.22 * env;
+          const y = cy + wingAmp * env * waveY + spreadY;
+          wingX[lineOffset + s] = x;
+          wingY[lineOffset + s] = y;
+        }
+      }
+    }
+
+    // --- Stage 3: Volumetric nebula fog (5-7 filled deformed layers in 1/5 offscreen buffer) ---
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    if (ctx.filter && ctx.filter !== "none") ctx.filter = "none";
+    ctx.globalCompositeOperation = "source-over";
+    ctx.globalAlpha = 1;
+    ctx.clearRect(0, 0, width, height);
+
+    const glow = this.ensureJellyfishGlowBuffer(width, height);
+    const gCtx = glow.ctx;
+    if (gCtx) {
+      const gw = glow.width;
+      const gh = glow.height;
+      const sx = gw / width;
+      const sy = gh / height;
+
+      gCtx.setTransform(1, 0, 0, 1, 0, 0);
+      gCtx.globalCompositeOperation = "source-over";
+      gCtx.clearRect(0, 0, gw, gh);
+      gCtx.setTransform(sx, 0, 0, sy, 0, 0);
+      if (gCtx.filter !== undefined) {
+        gCtx.filter = "blur(8px)";
+      }
+      gCtx.globalCompositeOperation = "screen";
+
+      const fogLayers = 6;
+      const fogColors = [deepHalo, famA, famB, famC, famA, famB];
+      const fogBoost = (0.85 + 0.22 * openEase + 0.24 * bassEnergy) * wallpaperFactor;
+
+      for (let fl = 0; fl < fogLayers; fl += 1) {
+        const contourIdx = Math.min(
+          totalContours - 1,
+          Math.round((fl / (fogLayers - 1)) * (totalContours - 1)),
+        );
+        const col = fogColors[fl];
+        const fogR = maxOuterR * (0.82 + fl * 0.05);
+        const grad = gCtx.createRadialGradient(cx, cy, ringR * 0.24, cx, cy, fogR);
+        const peakAlpha = (0.065 + 0.045 * (1 - Math.abs(fl / (fogLayers - 1) - 0.5) * 2)) * fogBoost;
+        grad.addColorStop(0, rgbaColor(col, 0));
+        grad.addColorStop(0.55, rgbaColor(col, peakAlpha));
+        grad.addColorStop(0.82, rgbaColor(col, peakAlpha * 0.65));
+        grad.addColorStop(1, rgbaColor(col, 0));
+
+        this.traceSmoothClosedMesh(gCtx, meshX, meshY, contourIdx * steps, steps);
+        gCtx.fillStyle = grad;
+        gCtx.fill();
+      }
+
+      if (gCtx.filter && gCtx.filter !== "none") {
+        gCtx.filter = "none";
+      }
+
+      ctx.save();
+      ctx.globalCompositeOperation = "screen";
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
+      ctx.drawImage(glow.canvas, 0, 0, width, height);
+      ctx.restore();
+    }
+
+    // --- Stage 4: Weightless side wing threads (no glow stroke behind wings) ---
+    ctx.save();
+    ctx.globalCompositeOperation = "screen";
+    ctx.lineJoin = "round";
+    ctx.lineCap = "round";
+
+    for (let sideIdx = 0; sideIdx < 2; sideIdx += 1) {
+      const sideBase = sideIdx * wingLines * wingSteps;
+      for (let k = 0; k < wingLines; k += 1) {
+        const fracK = k / Math.max(1, wingLines - 1);
+        const centerWeight = 1 - Math.abs(fracK - 0.5) * 2;
+        const col = fracK < 0.5
+          ? mixRgbTuple(famA, famB, fracK * 2)
+          : mixRgbTuple(famB, famC, (fracK - 0.5) * 2);
+        const alpha = (0.055 + 0.095 * centerWeight) * (0.80 + 0.20 * openEase) * wallpaperFactor;
+
+        const x0 = cx + (sideIdx === 0 ? -wingInnerX : wingInnerX);
+        const x1 = cx + (sideIdx === 0 ? -wingOuterX : wingOuterX);
+        const wingGrad = ctx.createLinearGradient(x0, cy, x1, cy);
+        wingGrad.addColorStop(0, rgbaColor(col, 0));
+        wingGrad.addColorStop(0.22, rgbaColor(col, alpha));
+        wingGrad.addColorStop(0.55, rgbaColor(col, alpha * 0.65));
+        wingGrad.addColorStop(0.85, rgbaColor(col, alpha * 0.14));
+        wingGrad.addColorStop(1, rgbaColor(col, 0));
+
+        this.traceSmoothOpenWing(ctx, wingX, wingY, sideBase + k * wingSteps, wingSteps);
+        ctx.strokeStyle = wingGrad;
+        ctx.lineWidth = (0.55 + 0.25 * centerWeight) * lineScale;
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+
+    // --- Stage 5: Delicate silk contours (16-22 main + soft outer veil, screen blend) ---
+    const lineBoost = (0.82 + 0.20 * openEase + 0.22 * bassEnergy) * wallpaperFactor;
+    ctx.save();
+    ctx.globalCompositeOperation = "screen";
+    ctx.lineJoin = "round";
+    ctx.lineCap = "round";
+
+    for (let c = 0; c < totalContours; c += 1) {
+      const isVeil = c >= mainContours;
+      const u = isVeil
+        ? (c - mainContours) / Math.max(1, veilContours - 1)
+        : c / Math.max(1, mainContours - 1);
+
+      let col;
+      let alpha;
+      let lw;
+      if (isVeil) {
+        col = mixRgbTuple(famB, famC, u * 0.65);
+        alpha = (0.05 + 0.08 * (1 - u)) * lineBoost;
+        lw = 0.55 * lineScale;
+      } else {
+        col = u < 0.45
+          ? mixRgbTuple(famA, famB, u / 0.45)
+          : mixRgbTuple(famB, famC, (u - 0.45) / 0.55);
+        const isOuterCrest = c >= mainContours - 3;
+        alpha = isOuterCrest
+          ? Math.min(0.38, (0.24 + 0.12 * u) * lineBoost)
+          : Math.min(0.24, (0.08 + 0.15 * u) * lineBoost);
+        lw = (0.55 + 0.35 * u) * lineScale;
+      }
+
+      this.traceSmoothClosedMesh(ctx, meshX, meshY, c * steps, steps);
+      ctx.strokeStyle = rgbaColor(col, alpha);
+      ctx.lineWidth = lw;
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // Soft radial center vignette so "Моя волна" & "Настроить" stay calm and legible.
+    ctx.save();
+    ctx.globalCompositeOperation = "destination-out";
+    const calmR = ringR * 0.46;
+    const calmMask = ctx.createRadialGradient(cx, cy, 0, cx, cy, calmR);
+    calmMask.addColorStop(0, "rgba(0,0,0,0.48)");
+    calmMask.addColorStop(0.60, "rgba(0,0,0,0.18)");
+    calmMask.addColorStop(1, "rgba(0,0,0,0)");
+    ctx.fillStyle = calmMask;
+    ctx.beginPath();
+    ctx.arc(cx, cy, calmR, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    // --- Stage 6: 650-850 crisp micro-dust sparkles along the 3-4 outer folds ---
+    const sprites = this.ensureJellyfishSprites(hotA, hotB, hotC, goldSpark);
+    const pool = this.jellyfishParticles;
+    const driftRate = 0.48 + 1.15 * treble + 0.38 * bassEnergy;
+    const sparkGain = (0.68 + 0.22 * openEase + 0.35 * treble + 0.15 * bassEnergy) * wallpaperFactor;
+    const activeCrests = Math.max(1, crestCursor);
+
+    ctx.save();
+    ctx.globalCompositeOperation = "screen";
+
+    for (let i = 0; i < pool.count; i += 1) {
+      let life = pool.life[i];
+      if (dt > 0) {
+        life += dt * pool.speed[i] * driftRate;
+        if (life >= 1) {
+          life -= 1;
+          pool.slot[i] = (pool.slot[i] + 5) % activeCrests;
+        }
+        pool.life[i] = life;
+      }
+
+      const slotIdx = pool.slot[i] % activeCrests;
+      const cBase = slotIdx * 5;
+      const ancX = crests[cBase];
+      const ancY = crests[cBase + 1];
+      const nDirX = crests[cBase + 2];
+      const nDirY = crests[cBase + 3];
+      const prom = crests[cBase + 4];
+      const tDirX = -nDirY;
+      const tDirY = nDirX;
+
+      const outward = (pool.jNorm[i] + life * pool.maxDrift[i]) * lineScale;
+      const tangShift = pool.jTang[i] * lineScale;
+      const px = cx + ancX + nDirX * outward + tDirX * tangShift;
+      const py = cy + ancY + nDirY * outward + tDirY * tangShift;
+
+      if (px < -8 || px > width + 8 || py < -8 || py > height + 8) continue;
+
+      const centerGuard = clamp01((Math.hypot(px - cx, py - cy) - ringR * 0.44) / Math.max(1, ringR * 0.16));
+      if (centerGuard <= 0.02) continue;
+
+      const riseFade = Math.min(1, life / 0.16);
+      const tailFade = Math.min(1, Math.pow(Math.max(0, 1 - life), 0.78) / 0.50);
+      const twinkle = 0.52 + 0.48 * Math.sin(t * (2.2 + pool.speed[i] * 4.5) + pool.phase[i]);
+      const crestWeight = 0.35 + 0.75 * prom;
+      const alpha = Math.min(0.92, riseFade * tailFade * twinkle * crestWeight * sparkGain * centerGuard);
+      if (alpha <= 0.025) continue;
+
+      const drawR = pool.size[i] * (1.85 + 0.30 * treble) * lineScale;
+      const toneIdx = pool.tone[i] === 3 ? 3 : crestTone[slotIdx];
+      ctx.globalAlpha = alpha;
+      ctx.drawImage(sprites[toneIdx], px - drawR, py - drawR, drawR * 2, drawR * 2);
+    }
+    ctx.restore();
   }
 }
