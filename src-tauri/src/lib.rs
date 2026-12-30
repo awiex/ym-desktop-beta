@@ -2575,25 +2575,63 @@ fn set_autostart_enabled(app: AppHandle, enabled: bool) -> Result<bool, String> 
     autostart::set_enabled(&app, TRAY_TITLE, enabled)
 }
 
+#[cfg(windows)]
+fn create_smtc_owner_hwnd() -> Option<*mut std::ffi::c_void> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, WS_OVERLAPPEDWINDOW};
+
+    let class_name: Vec<u16> = OsStr::new("STATIC").encode_wide().chain(Some(0)).collect();
+    let title: Vec<u16> = OsStr::new("Sonata Beta Media Controls")
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    // Hidden top-level Win32 owner window (no WebView2): keeps SMTC/media keys alive
+    // before "main" is created (--minimized / create=false) and after window.destroy() in tray.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            0,
+            class_name.as_ptr(),
+            title.as_ptr(),
+            WS_OVERLAPPEDWINDOW,
+            0,
+            0,
+            0,
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    (!hwnd.is_null()).then_some(hwnd.cast())
+}
+
 /// Подключает стандартные Windows SMTC (медиа-клавиши) через `souvlaki` без глобальных keyboard hooks.
 #[cfg(windows)]
 fn init_smtc(app: &AppHandle, engine: EngineHandle) -> Option<MediaControls> {
-    let window = app.get_webview_window("main")?;
-
     #[cfg(target_os = "windows")]
-    let hwnd = match window.window_handle() {
-        Ok(handle) => match handle.as_raw() {
-            RawWindowHandle::Win32(win32) => Some(win32.hwnd.get() as *mut std::ffi::c_void),
-            _ => None,
-        },
-        Err(err) => {
-            warn!("не удалось получить HWND для SMTC: {err}");
-            None
+    let hwnd = create_smtc_owner_hwnd().or_else(|| {
+        let window = app.get_webview_window("main")?;
+        match window.window_handle() {
+            Ok(handle) => match handle.as_raw() {
+                RawWindowHandle::Win32(win32) => Some(win32.hwnd.get() as *mut std::ffi::c_void),
+                _ => None,
+            },
+            Err(err) => {
+                warn!("не удалось получить HWND для SMTC: {err}");
+                None
+            }
         }
-    };
+    });
 
     #[cfg(not(target_os = "windows"))]
     let hwnd = None;
+
+    if hwnd.is_none() {
+        warn!("SMTC не инициализирован: отсутствует HWND");
+        return None;
+    }
 
     let config = PlatformConfig {
         dbus_name: "ym_desktop",
