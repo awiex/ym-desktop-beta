@@ -6,8 +6,9 @@ use std::time::Duration;
 
 use rodio::{ChannelCount, Decoder, SampleRate, Source};
 
-const START_BYTES: usize = 256 * 1024;
+const START_BYTES: usize = 512 * 1024;
 const PCM_FRAMES: usize = 2048;
+const MAX_INITIAL_RESERVE_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Debug)]
 pub struct FlacBuffer {
@@ -33,9 +34,14 @@ pub(crate) struct FlacDownload(Arc<FlacBuffer>);
 
 impl FlacDownload {
     pub fn new(length: u64) -> Self {
+        let initial_cap = usize::try_from(length.min(MAX_INITIAL_RESERVE_BYTES)).unwrap_or(0);
         Self(Arc::new(FlacBuffer {
             length,
-            data: Mutex::new(DownloadData::default()),
+            data: Mutex::new(DownloadData {
+                pending: Vec::with_capacity(initial_cap),
+                complete: None,
+                closed: false,
+            }),
             changed: Condvar::new(),
         }))
     }
@@ -183,7 +189,7 @@ impl FlacSource {
             state: progress.clone(),
             offset: 0,
         };
-        let (sender, receiver) = mpsc::sync_channel(12);
+        let (sender, receiver) = mpsc::sync_channel(32);
         std::thread::Builder::new()
             .name("ym-flac-decoder".into())
             .spawn(move || {
@@ -303,7 +309,8 @@ mod tests {
         // Insert padding between STREAMINFO and the remaining FLAC metadata.
         let fixture = include_bytes!("../../tests/fixtures/silence.flac");
         let mut bytes = fixture[..42].to_vec();
-        bytes.extend_from_slice(&[1, 4, 0, 0]);
+        let pad_len = (START_BYTES as u32).to_be_bytes();
+        bytes.extend_from_slice(&[1, pad_len[1], pad_len[2], pad_len[3]]);
         bytes.resize(bytes.len() + START_BYTES, 0);
         bytes.extend_from_slice(&fixture[42..]);
 

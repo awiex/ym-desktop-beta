@@ -1641,22 +1641,23 @@
           <button id="mobile-player-close" class="mobile-player-icon-btn" type="button" aria-label="Свернуть плеер">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
           </button>
-          <div class="mobile-player-header-center">
-            <div class="mobile-player-mode-switch" role="tablist" aria-label="Режим плеера">
-              <button id="mobile-player-tab-cover" class="mobile-player-mode-btn" type="button" role="tab" aria-selected="true" aria-controls="mobile-player-stage">Трек</button>
-              <button id="mobile-player-tab-lyrics" class="mobile-player-mode-btn" type="button" role="tab" aria-selected="false" aria-controls="mobile-player-lyrics-pane">Текст</button>
-            </div>
-            <h2 id="mobile-player-heading" class="mobile-player-heading">Моя волна</h2>
-          </div>
+          <h2 id="mobile-player-heading" class="mobile-player-heading">Моя волна</h2>
           <button id="mobile-player-queue-btn" class="mobile-player-icon-btn" type="button" aria-label="Очередь треков" aria-expanded="false" aria-controls="mobile-player-queue-sheet">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h10M4 18h10"/><path d="m17 14 4 2.5-4 2.5z" fill="currentColor" stroke="none"/></svg>
           </button>
         </header>
 
-        <div id="mobile-player-lyrics-pane" class="mobile-player-lyrics-pane hidden" role="tabpanel" aria-labelledby="mobile-player-tab-lyrics">
+        <div id="mobile-player-lyrics-pane" class="mobile-player-lyrics-pane hidden" role="region" aria-label="Текст песни">
+          <button id="mobile-player-lyrics-collapse" class="mobile-player-lyrics-collapse" type="button" aria-label="Свернуть текст песни" title="Свернуть текст">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7"/></svg>
+          </button>
           <div id="mobile-player-lyrics-body" class="mobile-player-lyrics-body"></div>
           <footer class="mobile-player-lyrics-footer">
             <div class="mobile-player-lyrics-meta">
+              <div class="mobile-player-lyrics-art" aria-hidden="true">
+                <img id="mobile-player-lyrics-cover" class="hidden" alt="" decoding="async" />
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/></svg>
+              </div>
               <div class="mobile-player-lyrics-copy">
                 <div id="mobile-player-lyrics-title" class="mobile-player-lyrics-title">Выберите трек</div>
                 <div id="mobile-player-lyrics-artist" class="mobile-player-lyrics-artist"></div>
@@ -1672,16 +1673,21 @@
                 </svg>
               </button>
             </div>
-            <div class="mobile-player-lyrics-progress" aria-hidden="true"><span id="mobile-player-lyrics-progress-fill"></span></div>
           </footer>
         </div>
 
         <div id="mobile-player-stage" class="mobile-player-stage">
-          <div class="mobile-player-cover-wrap">
+          <div id="mobile-player-cover-wrap" class="mobile-player-cover-wrap">
             <div id="mobile-player-cover-fallback" class="mobile-player-cover-fallback" aria-hidden="true">
               <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/></svg>
             </div>
             <img id="mobile-player-cover" class="mobile-player-cover hidden" alt="" decoding="async" />
+            <div id="mobile-player-inline-lyrics" class="mobile-player-inline-lyrics" aria-live="polite" aria-hidden="true">
+              <button id="mobile-player-inline-expand" class="mobile-player-inline-expand" type="button" aria-label="Развернуть текст песни" title="На весь экран">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>
+              </button>
+              <div id="mobile-player-inline-lyrics-content" class="mobile-player-inline-lyrics-content"></div>
+            </div>
           </div>
 
           <div class="mobile-player-meta-row">
@@ -1732,26 +1738,15 @@
             </button>
           </div>
 
-          <div class="mobile-player-secondary-actions" role="group" aria-label="Инструменты трека">
-            <button id="mobile-player-lyrics" class="mobile-player-sec-btn" type="button" aria-label="Текст песни">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h12M4 18h8"/><circle cx="19" cy="17" r="2.2"/></svg>
-              <span>Текст</span>
+          <div class="mobile-player-secondary-actions mobile-player-pill-actions" role="group" aria-label="Инструменты трека">
+            <button id="mobile-player-eq-btn" class="mobile-player-sec-btn mobile-player-pill-btn" type="button" aria-label="Звук и эквалайзер" title="Звук и эквалайзер" aria-haspopup="dialog">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" aria-hidden="true"><path d="M4 7h3m4 0h9M4 12h9m4 0h3M4 17h3m4 0h9"/><circle cx="9" cy="7" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="9" cy="17" r="2"/></svg>
             </button>
-            <button id="mobile-player-playlist-btn" class="mobile-player-sec-btn" type="button" aria-label="Добавить в плейлист" aria-haspopup="dialog" aria-expanded="false" aria-controls="mobile-player-playlist-sheet">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
-              <span>В плейлист</span>
+            <button id="mobile-player-lyrics" class="mobile-player-sec-btn mobile-player-pill-btn mobile-player-pill-center" type="button" aria-label="Текст песни" title="Текст песни" aria-pressed="false">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h12M4 18h8"/><circle cx="19" cy="17" r="2.2"/></svg>
             </button>
-            <button id="mobile-player-sleep-btn" class="mobile-player-sec-btn" type="button" aria-haspopup="dialog" aria-expanded="false">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 15.1A8.1 8.1 0 0 1 8.9 4a8.6 8.6 0 1 0 11.1 11.1Z"/></svg>
-              <span id="mobile-player-sleep-label">Таймер</span>
-            </button>
-            <button id="mobile-player-eq-btn" class="mobile-player-sec-btn" type="button" aria-haspopup="dialog">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 7h3m4 0h9M4 12h9m4 0h3M4 17h3m4 0h9"/><circle cx="9" cy="7" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="9" cy="17" r="2"/></svg>
-              <span>Звук</span>
-            </button>
-            <button id="mobile-player-offline" class="mobile-player-sec-btn" type="button" aria-label="Скачать трек">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v9m-3.5-3.5 3.5 3.5 3.5-3.5"/></svg>
-              <span id="mobile-player-offline-label">Скачать</span>
+            <button id="mobile-player-offline" class="mobile-player-sec-btn mobile-player-pill-btn" type="button" aria-label="Скачать трек" title="Скачать трек" aria-pressed="false">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v9m-3.5-3.5 3.5 3.5 3.5-3.5"/></svg>
             </button>
           </div>
         </div>

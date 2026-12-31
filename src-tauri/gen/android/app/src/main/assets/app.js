@@ -767,6 +767,8 @@ let mobileWaveStageRequestId = 0;
 let mobileWaveStageKey = "";
 let mobileWaveTrackId = "";
 let mobileClosingTimer = null;
+let mobileOpenRaf = null;
+let mobileDetailRaf = null;
 let mobileSleepMode = null;
 let mobileSleepDeadline = null;
 let mobileSleepTimerId = null;
@@ -2537,11 +2539,11 @@ function applyAdaptiveBackground() {
   const tone = (color, strength) => color.map((component) => Math.round(14 + component * strength)).join(", ");
   document.body.classList.toggle("adaptive-bg-off", !adaptiveBackground);
   if (palette) {
-    el.lyricsOverlay.style.setProperty("--lyrics-base", `rgb(${tone(palette[1], 0.13)})`);
-    el.lyricsOverlay.style.setProperty("--lyrics-glow", `rgb(${tone(palette[0], 0.29)})`);
+    el.lyricsOverlay.style.setProperty("--lyrics-base", `rgb(${tone(palette[1], 0.14)})`);
+    el.lyricsOverlay.style.setProperty("--lyrics-glow", `rgb(${tone(palette[0], 0.34)})`);
     if (mp.overlay) {
-      mp.overlay.style.setProperty("--lyrics-base", `rgb(${tone(palette[1], 0.13)})`);
-      mp.overlay.style.setProperty("--lyrics-glow", `rgb(${tone(palette[0], 0.29)})`);
+      mp.overlay.style.setProperty("--lyrics-base", `rgb(${tone(palette[1], 0.14)})`);
+      mp.overlay.style.setProperty("--lyrics-glow", `rgb(${tone(palette[0], 0.34)})`);
     }
     el.playerBar.style.setProperty("--player-cover-glow", `rgba(${palette[0].join(", ")}, 0.17)`);
     document.body.style.setProperty("--glass-cover-a", `rgb(${palette[0].join(", ")})`);
@@ -2787,10 +2789,20 @@ function isMobileViewport() {
   return mobileApp || compactViewport.matches;
 }
 
+function isMobileOverlayBlockingCanvas() {
+  if (!isMobileViewport()) return false;
+  // Keep canvases paused through the entire closing animation; resume only inside finishClose.
+  const settingsOpen = Boolean(el.settingsModal?.open);
+  const eqOpen = Boolean(el.eqModal && !el.eqModal.classList.contains("hidden"));
+  const playerVisible = Boolean(mp.overlay && !mp.overlay.classList.contains("hidden"));
+  return settingsOpen || eqOpen || playerVisible;
+}
+
 function waveIsVisible() {
   return isWindowVisible()
     && !el.lyricsOverlay.open
     && !isMobilePlayerOpen()
+    && !(isMobileViewport() && isMobileOverlayBlockingCanvas())
     && state.currentView === "wave"
     && !el.appShell.classList.contains("hidden");
 }
@@ -2814,6 +2826,7 @@ function syncWaveAnimation() {
   el.waveView.classList.toggle("wave-still", disableWaveAnimation);
   el.waveView.dataset.waveStyle = waveStyle;
   waveVisual.setState({ visible, playing, reactive, reduced, desktop: !isMobileViewport(), style: waveStyle });
+  if (isMobileViewport()) syncSnowfall();
   syncEqSpectrum();
   const waveSubscribed = Boolean(waveVisual.hasRenderer() && visible && playing && reactive && !reduced && waveStyle !== "minimal");
   const eqSubscribed = Boolean(eqOpen && isWindowVisible() && playing);
@@ -2825,6 +2838,7 @@ function syncWaveAnimation() {
 }
 
 let waveSettingsCloseTimer;
+let waveSettingsOpenRaf = null;
 
 function focusWaveToggleButton() {
   const dockTuneBtn = document.getElementById("btn-wave-dock-tune");
@@ -2837,11 +2851,25 @@ function openWaveSettings() {
   const reopening = panel.matches(":popover-open");
   const dockTuneBtn = document.getElementById("btn-wave-dock-tune");
   clearTimeout(waveSettingsCloseTimer);
+  if (waveSettingsOpenRaf !== null) {
+    cancelAnimationFrame(waveSettingsOpenRaf);
+    waveSettingsOpenRaf = null;
+  }
   panel.inert = false;
-  if (compactViewport.matches) {
+  panel.classList.remove("is-closing");
+  if (isMobileViewport()) {
     if (!reopening) panel.showPopover({ source: el.waveSettingsButton || undefined });
-    panel.classList.add("is-expanded");
     el.waveSettingsButton?.setAttribute("aria-expanded", "true");
+    waveSettingsOpenRaf = requestAnimationFrame(() => {
+      waveSettingsOpenRaf = requestAnimationFrame(() => {
+        waveSettingsOpenRaf = null;
+        if (!panel.matches(":popover-open")) return;
+        panel.classList.add("is-expanded");
+        requestAnimationFrame(() => {
+          if (panel.matches(":popover-open")) renderWaveSettings();
+        });
+      });
+    });
     syncWaveAnimation();
     return;
   }
@@ -2862,26 +2890,45 @@ function openWaveSettings() {
 
 function closeWaveSettings(immediate = false) {
   const panel = el.wavePills;
+  if (waveSettingsOpenRaf !== null) {
+    cancelAnimationFrame(waveSettingsOpenRaf);
+    waveSettingsOpenRaf = null;
+  }
+  clearTimeout(waveSettingsCloseTimer);
   el.waveView?.classList.remove("wave-settings-open", "wave-hero-hidden");
   el.waveView?.style.removeProperty("--wave-hero-shift");
   el.waveSettingsButton?.setAttribute("aria-expanded", "false");
   document.getElementById("btn-wave-dock-tune")?.setAttribute("aria-expanded", "false");
   if (!panel.matches(":popover-open")) return;
   if (immediate || reducedMotion.matches) {
+    panel.classList.remove("is-expanded", "is-closing", "is-sliding");
     panel.hidePopover();
+    if (isMobileViewport()) syncWaveAnimation();
     return;
   }
-  if (!panel.classList.contains("is-expanded")) return;
+  if (!panel.classList.contains("is-expanded") && !panel.classList.contains("is-closing")) {
+    panel.hidePopover();
+    if (isMobileViewport()) syncWaveAnimation();
+    return;
+  }
   panel.classList.remove("is-sliding");
   panel.classList.remove("is-expanded");
+  panel.classList.add("is-closing");
   panel.inert = true;
-  const duration = parseFloat(getComputedStyle(panel).getPropertyValue("--wave-close-duration"));
-  waveSettingsCloseTimer = setTimeout(finishWaveSettingsClose, duration + 40);
+  const duration = isMobileViewport()
+    ? 170
+    : parseFloat(getComputedStyle(panel).getPropertyValue("--wave-close-duration"));
+  waveSettingsCloseTimer = setTimeout(finishWaveSettingsClose, (Number.isFinite(duration) ? duration : 170) + 25);
 }
 
 function finishWaveSettingsClose() {
   const panel = el.wavePills;
-  if (!panel.classList.contains("is-expanded") && panel.matches(":popover-open")) panel.hidePopover();
+  clearTimeout(waveSettingsCloseTimer);
+  if (!panel.classList.contains("is-expanded") && panel.matches(":popover-open")) {
+    panel.classList.remove("is-closing");
+    panel.hidePopover();
+    if (isMobileViewport()) syncWaveAnimation();
+  }
 }
 
 function setWaveStyle(nextStyle) {
@@ -2958,6 +3005,7 @@ function renderWaveSettings() {
   }
   el.waveSettingsClear.classList.toggle("hidden", !summary);
   el.waveSettingsReset.disabled = !summary;
+  syncMobileWaveStreamPill();
 }
 
 const mobileWaveEl = {
@@ -3187,8 +3235,16 @@ function getMobileWaveStreamPillText() {
 function syncMobileWaveStreamPill() {
   if (!mobileWaveEl.streamPill) return;
   const text = getMobileWaveStreamPillText();
+  const bottomShowsFilters = Boolean(
+    el.waveSettingsControl
+    && !el.waveSettingsControl.hidden
+    && el.waveSettingsControl.hasAttribute("data-active")
+    && el.waveSettingsButton
+    && !el.waveSettingsButton.classList.contains("hidden")
+  );
+  // Show active filters in a single place: suppress the top pill when the bottom button shows them.
   mobileWaveEl.streamPill.textContent = text;
-  mobileWaveEl.streamPill.hidden = !text;
+  mobileWaveEl.streamPill.hidden = !text || bottomShowsFilters;
 }
 
 function renderWaveView() {
@@ -3356,16 +3412,21 @@ function menuTargetToPinItem(target) {
   return pinFromPlaylist(target);
 }
 
-function closePlaylistMenu(restoreFocus = false) {
+function closePlaylistMenu(restoreFocus = false, immediate = false) {
   if (!el.playlistMenu) return;
-  const wasOpen = !el.playlistMenu.classList.contains("hidden");
-  el.playlistMenu.classList.add("hidden");
+  const wasOpen = !el.playlistMenu.classList.contains("hidden") && !el.playlistMenu.classList.contains("is-closing");
   if (playlistMenuTrigger) {
     playlistMenuTrigger.setAttribute("aria-expanded", "false");
     if (restoreFocus && wasOpen) playlistMenuTrigger.focus({ preventScroll: true });
     playlistMenuTrigger = null;
   }
   playlistMenuTarget = null;
+  if (!immediate && mobileHooks.animateSheetClose?.(el.playlistMenu, () => {
+    el.playlistMenu.classList.add("hidden");
+  })) {
+    return;
+  }
+  el.playlistMenu.classList.add("hidden");
   mobileHooks.onSheetClose?.(el.playlistMenu);
 }
 
@@ -5292,6 +5353,7 @@ function setLyricsMessage(message) {
   el.lyricsBody.classList.add("muted");
   el.lyricsHint.classList.add("hidden");
   syncQuoteCardTrigger();
+  mobileHooks.onLyricsUpdated?.({ synced: false, lines: [], message });
 }
 
 function lyricsIsVisible() {
@@ -5391,6 +5453,7 @@ function applyParsedLyrics(parsed) {
   });
 
   el.lyricsBody.appendChild(frag);
+  mobileHooks.onLyricsUpdated?.({ synced: state.lyrics.synced, lines: state.lyrics.lines, message: "" });
   syncActiveLyric(state.positionMs, true);
 }
 
@@ -5447,6 +5510,7 @@ function syncActiveLyric(positionMs, forceScroll = false) {
   const children = el.lyricsBody.children;
   setLyricFocusClasses(children, state.activeLyricIndex, false);
   state.activeLyricIndex = nextIdx;
+  mobileHooks.syncActiveLyric?.(nextIdx, lines, true);
   if (nextIdx >= 0 && children[nextIdx]) {
     setLyricFocusClasses(children, nextIdx, true);
     const lineEl = children[nextIdx];
@@ -6117,10 +6181,16 @@ function showTrackMenu(track, preferredX, preferredY, inLyrics = false, remove =
   mobileHooks.onTrackMenuOpen?.(track, playlistsOnly);
 }
 
-function hideContextMenu() {
-  el.contextMenu.classList.add("hidden");
-  if (el.contextMenu.parentElement !== contextMenuHome) contextMenuHome.appendChild(el.contextMenu);
+function hideContextMenu(immediate = false) {
   el.lyricsMore.setAttribute("aria-expanded", "false");
+  const finish = () => {
+    el.contextMenu.classList.add("hidden");
+    if (el.contextMenu.parentElement !== contextMenuHome) contextMenuHome.appendChild(el.contextMenu);
+  };
+  if (!immediate && mobileHooks.animateSheetClose?.(el.contextMenu, finish)) {
+    return;
+  }
+  finish();
   mobileHooks.onSheetClose?.(el.contextMenu);
 }
 
@@ -8457,11 +8527,14 @@ function syncMobilePlayerOffline() {
   const id = String(state.currentTrack?.id || "");
   const saved = state.offlineTracks.has(id);
   const pending = state.offlineDownloads.has(id);
+  const label = pending ? "Загрузка…" : saved ? "Скачано" : "Скачать";
   mp.offlineBtn.classList.toggle("hidden", state.webFreeMode);
   mp.offlineBtn.disabled = !id || pending || state.webFreeMode;
   mp.offlineBtn.classList.toggle("is-added", saved);
   mp.offlineBtn.setAttribute("aria-pressed", String(saved));
-  mp.offlineLabel.textContent = pending ? "Загрузка…" : saved ? "Скачано" : "Скачать";
+  mp.offlineBtn.setAttribute("aria-label", label);
+  mp.offlineBtn.title = label;
+  if (mp.offlineLabel) mp.offlineLabel.textContent = label;
 }
 
 function renderMobilePlayerOptions() {
@@ -8874,6 +8947,7 @@ function updateMobileSleepLabel() {
     mp.sleepLabel.textContent = mobileLabel;
     mp.sleepBtn.classList.toggle("is-active", activeOption !== "0");
   }
+  mobileHooks.syncSleepTimer?.(mobileLabel, activeOption);
   for (const btn of mp.sleepOptions) {
     btn.setAttribute("aria-pressed", String(btn.dataset.sleepOption === activeOption));
   }
@@ -9034,14 +9108,14 @@ function openMobileSleepSheet() {
   closeMobilePlaylistSheet();
   updateMobileSleepLabel();
   mp.sleepSheet.classList.remove("hidden");
-  mp.sleepBtn.setAttribute("aria-expanded", "true");
+  mp.sleepBtn?.setAttribute("aria-expanded", "true");
   mp.sleepClose.focus({ preventScroll: true });
 }
 
 function closeMobileSleepSheet() {
   if (!mp.sleepSheet || mp.sleepSheet.classList.contains("hidden")) return;
   mp.sleepSheet.classList.add("hidden");
-  mp.sleepBtn.setAttribute("aria-expanded", "false");
+  mp.sleepBtn?.setAttribute("aria-expanded", "false");
 }
 
 function trackShareUrl(track) {
@@ -9100,10 +9174,18 @@ function openMobilePlayer() {
   if (!compactViewport.matches || !state.currentTrack || !mp.overlay) return;
   clearTimeout(mobileClosingTimer);
   mobileClosingTimer = null;
+  if (mobileOpenRaf !== null) {
+    cancelAnimationFrame(mobileOpenRaf);
+    mobileOpenRaf = null;
+  }
+  if (mobileDetailRaf !== null) {
+    cancelAnimationFrame(mobileDetailRaf);
+    mobileDetailRaf = null;
+  }
   closeProfilePopover(false);
   setPlayerMoreOpen(false);
-  hideContextMenu();
-  closePlaylistMenu(false);
+  hideContextMenu(true);
+  closePlaylistMenu(false, true);
   closeMobileQueueSheet();
   closeMobilePlaylistSheet();
   closeMobileSleepSheet();
@@ -9111,47 +9193,79 @@ function openMobilePlayer() {
   renderMobilePlayer(false);
   renderNowPlayingLike();
   renderMobilePlayerPosition(state.positionMs);
-  renderMobilePlayerPlaylists();
-  loadMobilePlayerDetails(state.currentTrack);
-  if (!state.playlistsReady && state.uid) refreshPlaylistList();
-  if (!state.collectionMediaLoaded && state.uid) requestCollectionMedia(false);
 
-  mp.overlay.classList.remove("hidden");
-  void mp.overlay.offsetHeight;
+  const wasHidden = mp.overlay.classList.contains("hidden");
+  mp.overlay.classList.remove("hidden", "is-closing");
   mp.scroll.scrollTop = 0;
-  requestAnimationFrame(() => {
-    if (!mp.overlay.classList.contains("hidden") && mobileClosingTimer === null) {
-      mp.overlay.classList.add("is-open");
-      syncWaveAnimation();
-      syncMobilePlayerShot();
+  const startOpen = () => {
+    mobileOpenRaf = null;
+    if (mp.overlay.classList.contains("hidden") || mobileClosingTimer !== null) return;
+    mp.overlay.classList.add("is-open");
+    syncWaveAnimation();
+    syncMobilePlayerShot();
+    mobileDetailRaf = requestAnimationFrame(() => {
+      mobileDetailRaf = null;
+      if (mp.overlay.classList.contains("hidden") || !mp.overlay.classList.contains("is-open")) return;
+      renderMobilePlayerPlaylists();
+      loadMobilePlayerDetails(state.currentTrack);
       renderMobilePlayerPosition(state.positionMs);
-    }
-  });
+      if (!state.playlistsReady && state.uid) refreshPlaylistList();
+      if (!state.collectionMediaLoaded && state.uid) requestCollectionMedia(false);
+    });
+  };
+  if (wasHidden) {
+    // Double rAF lets WebKit/Chromium commit translate3d(0, 100%, 0) without a synchronous reflow.
+    mobileOpenRaf = requestAnimationFrame(() => {
+      mobileOpenRaf = requestAnimationFrame(startOpen);
+    });
+  } else {
+    mobileOpenRaf = requestAnimationFrame(startOpen);
+  }
   mp.closeBtn.focus({ preventScroll: true });
 }
 
 function closeMobilePlayer(immediate = false) {
   if (!mp.overlay || mp.overlay.classList.contains("hidden")) return;
   mobileHooks.beforeCloseMobilePlayer?.();
+  if (mobileOpenRaf !== null) {
+    cancelAnimationFrame(mobileOpenRaf);
+    mobileOpenRaf = null;
+  }
+  if (mobileDetailRaf !== null) {
+    cancelAnimationFrame(mobileDetailRaf);
+    mobileDetailRaf = null;
+  }
   clearTimeout(mobileClosingTimer);
   mobileClosingTimer = null;
   closeMobileQueueSheet();
   closeMobilePlaylistSheet();
   closeMobileSleepSheet();
   mp.overlay.classList.remove("is-open");
-  syncWaveAnimation();
+  mp.overlay.classList.add("is-closing");
   syncMobilePlayerShot();
-  const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
-  if (immediate || reducedMotion) {
+  const reduced = reducedMotion.matches;
+  if (immediate || reduced) {
+    mp.overlay.classList.remove("is-closing");
     mp.overlay.classList.add("hidden");
+    syncWaveAnimation();
     return;
   }
-  mobileClosingTimer = setTimeout(() => {
+  const finish = () => {
+    clearTimeout(mobileClosingTimer);
     mobileClosingTimer = null;
     if (!mp.overlay.classList.contains("is-open")) {
+      mp.overlay.classList.remove("is-closing");
       mp.overlay.classList.add("hidden");
+      syncWaveAnimation();
     }
-  }, 300);
+  };
+  mp.overlay.addEventListener("transitionend", function onEnd(event) {
+    if (event.target === mp.overlay && event.propertyName === "transform") {
+      mp.overlay.removeEventListener("transitionend", onEnd);
+      finish();
+    }
+  });
+  mobileClosingTimer = setTimeout(finish, 195);
 }
 
 function showSearchStatus(message) {
@@ -9896,11 +10010,16 @@ function isEqPresetMenuOpen() {
   return !el.eqPresetsMenu.classList.contains("hidden");
 }
 
-function closeEqPresetMenu(restoreFocus = false) {
-  if (!isEqPresetMenuOpen()) return;
-  el.eqPresetsMenu.classList.add("hidden");
+function closeEqPresetMenu(restoreFocus = false, immediate = false) {
+  if (!isEqPresetMenuOpen() || el.eqPresetsMenu.classList.contains("is-closing")) return;
   el.eqPresets.setAttribute("aria-expanded", "false");
   if (restoreFocus) el.eqPresets.focus();
+  if (!immediate && mobileHooks.animateSheetClose?.(el.eqPresetsMenu, () => {
+    el.eqPresetsMenu.classList.add("hidden");
+  })) {
+    return;
+  }
+  el.eqPresetsMenu.classList.add("hidden");
   mobileHooks.onSheetClose?.(el.eqPresetsMenu);
 }
 
@@ -10505,10 +10624,15 @@ syncQualityBadge();
 let lastEqReturnFocus = null;
 
 function syncEqualizerButtonUi() {
-  if (!el.desktopPlayerEq) return;
+  const eqEnabled = Boolean(state.eq?.enabled);
   const open = !el.eqModal.classList.contains("hidden");
+  if (mp.eqBtn) {
+    mp.eqBtn.setAttribute("aria-pressed", String(eqEnabled));
+    mp.eqBtn.classList.toggle("is-active", eqEnabled);
+  }
+  if (!el.desktopPlayerEq) return;
   el.desktopPlayerEq.setAttribute("aria-expanded", String(open));
-  el.desktopPlayerEq.classList.toggle("is-eq-active", Boolean(state.eq?.enabled));
+  el.desktopPlayerEq.classList.toggle("is-eq-active", eqEnabled);
 }
 
 function openSoundSettings(returnFocusTarget = null) {
@@ -10518,6 +10642,18 @@ function openSoundSettings(returnFocusTarget = null) {
   lastEqReturnFocus = returnFocusTarget || document.activeElement;
   closeProfilePopover(false);
   setPlayerMoreOpen(false);
+  if (mobileHooks.onSoundSettingsOpen?.(() => {
+    renderQualityControls();
+    renderAudioDeviceOptions();
+    refreshAudioDevices();
+    renderEqualizerUi();
+    syncEqualizerButtonUi();
+    el.btnCloseEq?.focus({ preventScroll: true });
+  })) {
+    syncEqualizerButtonUi();
+    syncWaveAnimation();
+    return;
+  }
   renderQualityControls();
   renderAudioDeviceOptions();
   refreshAudioDevices();
@@ -10541,16 +10677,23 @@ if (el.desktopPlayerTrack) {
 }
 
 function closeSoundSettings() {
-  closeEqPresetMenu(false);
+  closeEqPresetMenu(false, true);
   flushEqualizer();
+  const restoreFocus = () => {
+    syncWaveAnimation();
+    if (mobileHooks.afterCloseSoundSettings?.()) return;
+    if (isMobilePlayerOpen() && mp.eqBtn) mp.eqBtn.focus();
+    else if (el.playerDock.classList.contains("desktop-player-bar") && el.desktopPlayerEq) el.desktopPlayerEq.focus();
+    else if (lastEqReturnFocus?.isConnected) lastEqReturnFocus.focus();
+    else el.btnPlayerMore.focus();
+  };
+  if (mobileHooks.onSoundSettingsClose?.(restoreFocus)) {
+    syncEqualizerButtonUi();
+    return;
+  }
   el.eqModal?.classList.add("hidden");
   syncEqualizerButtonUi();
-  syncWaveAnimation();
-  if (mobileHooks.afterCloseSoundSettings?.()) return;
-  if (isMobilePlayerOpen() && mp.eqBtn) mp.eqBtn.focus();
-  else if (el.playerDock.classList.contains("desktop-player-bar") && el.desktopPlayerEq) el.desktopPlayerEq.focus();
-  else if (lastEqReturnFocus?.isConnected) lastEqReturnFocus.focus();
-  else el.btnPlayerMore.focus();
+  restoreFocus();
 }
 
 el.eqModal?.querySelector(".eq-scroll")?.addEventListener("scroll", () => closeEqPresetMenu(false));
@@ -10700,6 +10843,14 @@ function openSettingsModal(tabName = "interface") {
   if (mobileApp && tabName === "discord") tabName = "interface";
   const fromPopover = el.profilePopover.contains(document.activeElement);
   closeProfilePopover(fromPopover);
+  if (mobileHooks.onSettingsOpen?.(tabName, () => {
+    renderDiscordPreferences();
+    renderInterfacePreferences();
+    refreshAutostartSetting();
+  })) {
+    syncWaveAnimation();
+    return;
+  }
   renderDiscordPreferences();
   renderInterfacePreferences();
   refreshAutostartSetting();
@@ -10709,7 +10860,6 @@ function openSettingsModal(tabName = "interface") {
   }
   syncWaveAnimation();
   el.settingsModal.scrollTop = 0;
-  if (mobileHooks.onSettingsOpen?.(tabName)) return;
   const activeTab = el.settingsModal.querySelector(`[data-settings-tab="${tabName}"]`);
   activeTab?.focus({ preventScroll: true });
 }
@@ -10719,7 +10869,10 @@ el.btnSettingsBack.onclick = () => {
   el.settingsModal.close();
   openProfilePopover(false);
 };
-el.btnCloseSettings.onclick = () => el.settingsModal.close();
+el.btnCloseSettings.onclick = () => {
+  if (mobileHooks.closeSettingsModal?.()) return;
+  el.settingsModal.close();
+};
 getVersion().then((version) => {
   document.getElementById("settings-version").textContent = `v${version}`;
   const mobileVer = document.getElementById("mobile-settings-version");
@@ -10732,7 +10885,9 @@ el.settingsModal.addEventListener("click", (event) => {
   if (event.target === el.settingsModal) {
     const bounds = el.settingsModal.getBoundingClientRect();
     if (event.clientX < bounds.left || event.clientX > bounds.right ||
-        event.clientY < bounds.top || event.clientY > bounds.bottom) el.settingsModal.close();
+        event.clientY < bounds.top || event.clientY > bounds.bottom) {
+      if (!mobileHooks.closeSettingsModal?.()) el.settingsModal.close();
+    }
     return;
   }
   const tab = event.target.closest("[data-settings-tab]");
@@ -12034,7 +12189,8 @@ function drawSnowfall(now) {
 
 function syncSnowfall() {
   if (!snowfallContext) return;
-  const play = snowfallConfig.enabled && isWindowEffectsActive() && windowFocused;
+  const mobilePaused = isMobileViewport() && (state.currentView !== "wave" || isMobileOverlayBlockingCanvas());
+  const play = snowfallConfig.enabled && isWindowEffectsActive() && windowFocused && !mobilePaused;
   if (play && snowfallFrame === null) {
     if (!snowfallSprite) {
       snowfallSprite = document.createElement("canvas");
@@ -12775,15 +12931,21 @@ el.wavePills.addEventListener("beforetoggle", (event) => {
   document.getElementById("btn-wave-dock-tune")?.setAttribute("aria-expanded", String(opening));
   if (opening) {
     closeProfilePopover(false);
+    if (isMobileViewport()) {
+      return;
+    }
     renderWaveSettings();
     positionWaveSettings();
-    if (compactViewport.matches) return;
     for (const element of [el.mainContent, el.searchInput, el.seekWrap, el.waveSettingsButton, el.wavePills]) {
       if (element) waveSettingsObserver.observe(element);
     }
   } else {
     clearTimeout(waveSettingsCloseTimer);
-    el.wavePills.classList.remove("is-expanded", "is-sliding");
+    if (waveSettingsOpenRaf !== null) {
+      cancelAnimationFrame(waveSettingsOpenRaf);
+      waveSettingsOpenRaf = null;
+    }
+    el.wavePills.classList.remove("is-expanded", "is-closing", "is-sliding");
     el.waveView?.classList.remove("wave-settings-open", "wave-hero-hidden");
     el.waveView?.style.removeProperty("--wave-hero-shift");
     el.wavePills.inert = true;
@@ -14228,7 +14390,9 @@ if (mp.overlay) {
   mp.like.onclick = () => el.btnNpLike.click();
   mp.repeat.onclick = () => el.btnRepeat.click();
   mp.lyricsBtn.onclick = () => {
-    if (state.currentTrack) openLyricsOverlay();
+    if (!state.currentTrack) return;
+    if (mobileHooks.toggleInlineLyrics?.()) return;
+    openLyricsOverlay();
   };
   mp.offlineBtn.onclick = () => el.btnPlayerOffline.click();
   if (mp.playlistBtn) mp.playlistBtn.onclick = openMobilePlaylistSheet;
@@ -14236,6 +14400,7 @@ if (mp.overlay) {
   mp.moreBtn.onclick = (event) => {
     event.stopPropagation();
     if (!state.currentTrack) return;
+    mobileHooks.onMobileMoreMenuOpen?.();
     const anchor = mp.moreBtn.getBoundingClientRect();
     showTrackMenu(state.currentTrack, anchor.right - 220, anchor.bottom + 8);
   };
@@ -14245,7 +14410,7 @@ if (mp.overlay) {
   };
   mp.artistLike.onclick = () => toggleArtistLiked(mobileCurrentArtist);
   mp.eqBtn.onclick = () => el.btnEq.click();
-  mp.sleepBtn.onclick = openMobileSleepSheet;
+  if (mp.sleepBtn) mp.sleepBtn.onclick = openMobileSleepSheet;
   mp.sleepClose.onclick = closeMobileSleepSheet;
   for (const btn of mp.sleepOptions) {
     btn.onclick = () => {
@@ -15536,7 +15701,9 @@ if (mobileApp) {
     closeMobilePlayer,
     isMobilePlayerOpen,
     closeMobileQueueSheet,
+    openMobilePlaylistSheet,
     closeMobilePlaylistSheet,
+    openMobileSleepSheet,
     closeMobileSleepSheet,
     setPlayerMoreOpen,
     setRightDrawer,
@@ -15544,6 +15711,7 @@ if (mobileApp) {
     syncActiveLyric,
     syncVirtualTrackListsIn,
     syncWaveAnimation,
+    syncSnowfall,
     renderPosition,
     clearSearchBoxForNavigation,
     refreshOfflineLibrary,

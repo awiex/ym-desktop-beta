@@ -40,10 +40,12 @@ pub(crate) const LYRICS_PLUS_REQUIRED_ERR: &str =
     "для просмотра текста песни нужна подписка Яндекс Плюс";
 
 /// Асинхронный клиент неофициального API Яндекс Музыки.
-/// Использует `native-tls` (SChannel на Windows), таймаут 15с и безопасный парсинг через `serde_json::Value`.
+/// Использует `native-tls` (Windows/iOS) или `rustls` (Android), отдельные пулы для API и аудиопотоков
+/// с keep-alive и безопасный парсинг через `serde_json::Value`.
 #[derive(Clone)]
 pub struct YandexMusicClient {
     http: Client,
+    audio_http: Client,
     base_url: String,
     token: String,
     device_header: String,
@@ -73,11 +75,29 @@ impl YandexMusicClient {
             .user_agent(API_USER_AGENT)
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(15))
+            .tcp_keepalive(Duration::from_secs(30))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_max_idle_per_host(6)
             .default_headers(default_headers)
+            .build()?;
+
+        // Выделенный клиент для аудиопотоков: без общего 15с таймаута (только read_timeout на чанк),
+        // чтобы крупные FLAC-файлы и временные просадки сети не обрывали загрузку.
+        let audio_builder = Client::builder();
+        #[cfg(target_os = "android")]
+        let audio_builder = configure_android_tls(audio_builder);
+        let audio_http = audio_builder
+            .user_agent(API_USER_AGENT)
+            .connect_timeout(Duration::from_secs(12))
+            .read_timeout(Duration::from_secs(20))
+            .tcp_keepalive(Duration::from_secs(30))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_max_idle_per_host(4)
             .build()?;
 
         Ok(Self {
             http,
+            audio_http,
             base_url: API_BASE_URL.to_owned(),
             token,
             device_header,
@@ -120,6 +140,7 @@ impl YandexMusicClient {
             .timeout(Duration::from_secs(2))
             .build()
             .unwrap();
+        client.audio_http = client.http.clone();
         client
     }
 
@@ -1605,18 +1626,80 @@ fn playlist_track_ref_from_entry(entry: &PlaylistTrackItem) -> Value {
         }))
     }
 
-    /// Скачивает аудиофайл по прямой ссылке потока в память.
+    /// Скачивает аудиофайл по прямой ссылке потока в память с автоматическим retry по `Range`.
     pub async fn download_audio_bytes(&self, stream_url: &str) -> Result<Vec<u8>, ApiError> {
-        Ok(self
-            .audio_response(stream_url)
-            .await?
-            .bytes()
-            .await?
-            .to_vec())
+        const MAX_RETRIES: u32 = 3;
+        const MAX_INITIAL_CAP: usize = 16 * 1024 * 1024;
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut expected_len: Option<u64> = None;
+        let mut last_error = None;
+
+        for attempt in 0..=MAX_RETRIES {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(150 * u64::from(attempt))).await;
+            }
+            let offset = bytes.len() as u64;
+            let mut resp = match self.audio_response_at(stream_url, offset).await {
+                Ok(resp) => resp,
+                Err(err) => {
+                    last_error = Some(err);
+                    continue;
+                }
+            };
+            if offset > 0 && resp.status() != StatusCode::PARTIAL_CONTENT {
+                // Сервер не поддержал Range — перезапускаем загрузку с начала.
+                bytes.clear();
+                expected_len = None;
+            }
+            if expected_len.is_none() {
+                expected_len = resp.content_length();
+                if let Some(len) = expected_len {
+                    let cap = usize::try_from(len).unwrap_or(MAX_INITIAL_CAP).min(MAX_INITIAL_CAP);
+                    bytes.reserve(cap.saturating_sub(bytes.len()));
+                }
+            }
+            let mut stream_err = None;
+            loop {
+                match resp.chunk().await {
+                    Ok(Some(chunk)) => bytes.extend_from_slice(&chunk),
+                    Ok(None) => break,
+                    Err(err) => {
+                        stream_err = Some(ApiError::from(err));
+                        break;
+                    }
+                }
+            }
+            if let Some(err) = stream_err {
+                last_error = Some(err);
+                continue;
+            }
+            if let Some(len) = expected_len
+                && (bytes.len() as u64) < len
+            {
+                last_error = Some(ApiError::ServerMessage(format!(
+                    "Преждевременный EOF аудиопотока ({} из {len} байт)",
+                    bytes.len()
+                )));
+                continue;
+            }
+            return Ok(bytes);
+        }
+
+        Err(last_error.unwrap_or_else(|| {
+            ApiError::ServerMessage("Не удалось загрузить аудиопоток".into())
+        }))
     }
 
-    async fn audio_response(&self, stream_url: &str) -> Result<reqwest::Response, ApiError> {
-        let resp = self.http.get(stream_url).send().await?;
+    async fn audio_response_at(
+        &self,
+        stream_url: &str,
+        offset: u64,
+    ) -> Result<reqwest::Response, ApiError> {
+        let mut req = self.audio_http.get(stream_url);
+        if offset > 0 {
+            req = req.header(reqwest::header::RANGE, format!("bytes={offset}-"));
+        }
+        let resp = req.send().await?;
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
@@ -1633,6 +1716,7 @@ fn playlist_track_ref_from_entry(entry: &PlaylistTrackItem) -> Value {
         stream: &StreamInfo,
         mut publish_buffer: impl FnMut(Arc<FlacBuffer>) -> bool,
     ) -> Result<(Arc<[u8]>, bool), ApiError> {
+        const MAX_RETRIES: u32 = 3;
         if !stream.codec.eq_ignore_ascii_case("flac") {
             return self
                 .download_audio_stream(stream)
@@ -1648,34 +1732,78 @@ fn playlist_track_ref_from_entry(entry: &PlaylistTrackItem) -> Value {
         let mut published = false;
         for url in std::iter::once(&stream.url).chain(stream.mirror_urls.iter()) {
             let result = async {
-                let mut response = self.audio_response(url).await?;
-                let length = response.content_length().filter(|length| {
+                let initial = self.audio_response_at(url, 0).await?;
+                let length = initial.content_length().filter(|length| {
                     // Bound the progressively seekable file to ordinary track sizes.
                     (256 * 1024..=256 * 1024 * 1024).contains(length)
                 });
                 if published || length.is_none() {
-                    let mut bytes = response.bytes().await?.to_vec();
+                    let mut bytes = initial.bytes().await?.to_vec();
                     if let Some(cipher) = &cipher {
                         decrypt_encraw_chunk(&mut bytes, cipher, 0);
                     }
                     return Ok((Arc::from(bytes), false));
                 }
-                let download = FlacDownload::new(length.unwrap());
-                let mut received = 0;
-                while let Some(chunk) = response.chunk().await? {
-                    let mut chunk = chunk.to_vec();
-                    if let Some(cipher) = &cipher {
-                        decrypt_encraw_chunk(&mut chunk, cipher, received);
+                let expected_len = length.unwrap();
+                let download = FlacDownload::new(expected_len);
+                let mut received: u64 = 0;
+                let mut response = Some(initial);
+                let mut retry_err = None;
+
+                for attempt in 0..=MAX_RETRIES {
+                    let mut resp = match response.take() {
+                        Some(r) => r,
+                        None => {
+                            tokio::time::sleep(Duration::from_millis(150 * u64::from(attempt)))
+                                .await;
+                            match self.audio_response_at(url, received).await {
+                                Ok(r) if r.status() == StatusCode::PARTIAL_CONTENT => r,
+                                Ok(_) => {
+                                    retry_err = Some(ApiError::ServerMessage(
+                                        "Сервер не поддержал Range при дозагрузке FLAC".into(),
+                                    ));
+                                    break;
+                                }
+                                Err(err) => {
+                                    retry_err = Some(err);
+                                    continue;
+                                }
+                            }
+                        }
+                    };
+                    let mut chunk_err = None;
+                    loop {
+                        match resp.chunk().await {
+                            Ok(Some(chunk)) => {
+                                let mut chunk = chunk.to_vec();
+                                if let Some(cipher) = &cipher {
+                                    decrypt_encraw_chunk(&mut chunk, cipher, received);
+                                }
+                                received += chunk.len() as u64;
+                                if let Some(buffer) = download.push(&chunk) {
+                                    published = publish_buffer(buffer);
+                                }
+                            }
+                            Ok(None) => break,
+                            Err(err) => {
+                                chunk_err = Some(ApiError::from(err));
+                                break;
+                            }
+                        }
                     }
-                    received += chunk.len() as u64;
-                    if let Some(buffer) = download.push(&chunk) {
-                        published = publish_buffer(buffer);
+                    if received >= expected_len {
+                        retry_err = None;
+                        break;
                     }
+                    retry_err = Some(chunk_err.unwrap_or_else(|| {
+                        ApiError::ServerMessage("Получен неполный аудиофайл FLAC".into())
+                    }));
                 }
-                if Some(received) != length {
-                    return Err(ApiError::ServerMessage(
-                        "Получен неполный аудиофайл FLAC".into(),
-                    ));
+
+                if received != expected_len {
+                    return Err(retry_err.unwrap_or_else(|| {
+                        ApiError::ServerMessage("Получен неполный аудиофайл FLAC".into())
+                    }));
                 }
                 Ok((download.finish(), published))
             }
@@ -2561,6 +2689,9 @@ fn cover_http_client() -> Result<&'static Client, ApiError> {
         .user_agent(API_USER_AGENT)
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(10))
+        .tcp_keepalive(Duration::from_secs(30))
+        .pool_idle_timeout(Duration::from_secs(60))
+        .pool_max_idle_per_host(4)
         .build()?;
     Ok(COVER_HTTP.get_or_init(|| client))
 }

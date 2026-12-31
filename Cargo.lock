@@ -4683,7 +4683,7 @@ dependencies = [
 
 [[package]]
 name = "tauri-plugin-ym-ios"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -5967,7 +5967,7 @@ dependencies = [
 
 [[package]]
 name = "ym-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "aes",
  "android-native-keyring-store",
@@ -5995,7 +5995,7 @@ dependencies = [
 
 [[package]]
 name = "ym-tauri"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "raw-window-handle",

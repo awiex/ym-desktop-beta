@@ -53,7 +53,8 @@ foreach ($toml in $cargoFiles) {
             Add-Err ("{0}:{1}: forbidden keyboard hook dependency" -f $relToml, $entry.Number)
         }
         $isAndroidReqwestRustls = ($relToml -eq "crates/ym-core/Cargo.toml") -and ($section -eq "target.'cfg(target_os = `"android`")'.dependencies")
-        if (($entry.Text -match '\brustls\b') -and -not $isAndroidReqwestRustls) {
+        $isDevProfileRustls = ($relToml -eq "Cargo.toml") -and ($section -eq "profile.dev.package.rustls")
+        if (($entry.Text -match '\brustls\b') -and -not $isAndroidReqwestRustls -and -not $isDevProfileRustls) {
             Add-Err ("{0}:{1}: rustls is forbidden outside Android; keep native-tls" -f $relToml, $entry.Number)
         }
     }

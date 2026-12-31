@@ -9,7 +9,51 @@
   --mobile-nav-height: 62px;
   --mobile-topbar-height: 54px;
   --mobile-sheet-bg: color-mix(in srgb, var(--surface-overlay) 98%, #000);
+  --mobile-ease-out: cubic-bezier(0.2, 0.9, 0.25, 1);
+  --mobile-ease-in: cubic-bezier(0.22, 0.85, 0.32, 1);
+  --mobile-ease-press: cubic-bezier(0.2, 0, 0, 1);
+  --mobile-open-dur: 250ms;
+  --mobile-close-dur: 170ms;
+  -webkit-tap-highlight-color: transparent;
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
 }
+
+:is(.android-app, .ios-app) :is(input, textarea, [contenteditable="true"]) {
+  -webkit-user-select: text;
+  user-select: text;
+  -webkit-touch-callout: default;
+}
+
+/* Мгновенный тач-отклик без 300ms задержки и выделения на обеих мобильных платформах. */
+:is(.android-app, .ios-app) :is(
+  button,
+  [role="button"],
+  .nav-btn,
+  .wave-filter,
+  .wave-tab-btn,
+  .wave-settings-button,
+  .mobile-settings-index-row,
+  .track-row,
+  .card,
+  .collection-card,
+  .collection-track-tile,
+  .ctx-item,
+  .player-more-item,
+  .mobile-search-chip,
+  .mobile-player-mode-btn,
+  .mobile-player-list-row,
+  .toggle-switch,
+  .playlist-item
+) {
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
 :root.ios-app {
   --mobile-nav-height: calc(62px + env(safe-area-inset-bottom, 0px));
 }
@@ -56,7 +100,7 @@
   border-radius: 12px;
   color: var(--muted);
   background: transparent;
-  transition: color 140ms ease, background-color 140ms ease, transform 120ms ease;
+  transition: color 140ms ease, background-color 140ms ease, transform 90ms var(--mobile-ease-press);
 }
 
 :is(.android-app, .ios-app) #sidebar-nav .nav-btn:active {
@@ -70,11 +114,13 @@
 
 :is(.android-app, .ios-app) #sidebar-nav .nav-btn.active svg {
   color: var(--accent-color, #ffdb36);
+  transform: translate3d(0, -1px, 0) scale(1.06);
 }
 
 :is(.android-app, .ios-app) #sidebar-nav svg {
   width: 21px;
   height: 21px;
+  transition: color 160ms ease, transform 180ms var(--mobile-ease-out);
 }
 
 :is(.android-app, .ios-app) #sidebar-nav .nav-label {
@@ -103,12 +149,16 @@
   padding: max(8px, env(safe-area-inset-top, 0px)) 12px 8px !important;
   background: var(--bg);
   border-bottom: 1px solid transparent;
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
   transition: border-color 160ms ease, background-color 160ms ease;
   z-index: 18;
 }
 
 :is(.android-app, .ios-app) .topbar.is-scrolled {
   border-bottom-color: var(--border);
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
 }
 
 :is(.android-app, .ios-app) body.has-custom-wallpaper #app-shell:not([data-view="wave"]) .topbar {
@@ -281,16 +331,18 @@
   inset: 0;
   z-index: 80;
   background: rgb(5 4 9 / 64%);
-  animation: mobile-backdrop-in 150ms ease-out;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 250ms var(--mobile-ease-out);
+}
+
+:is(.android-app, .ios-app) .mobile-sheet-backdrop.is-open {
+  opacity: 1;
+  pointer-events: auto;
 }
 
 :is(.android-app, .ios-app) .mobile-sheet-backdrop.hidden {
   display: none !important;
-}
-
-@keyframes mobile-backdrop-in {
-  from { opacity: 0; }
-  to { opacity: 1; }
 }
 
 :is(.android-app, .ios-app) .mobile-sheet-handle {
@@ -374,27 +426,37 @@
   border: 1px solid var(--border) !important;
   border-bottom: 0 !important;
   background: var(--mobile-sheet-bg) !important;
-  box-shadow: 0 -10px 36px rgb(0 0 0 / 50%) !important;
+  box-shadow: 0 -8px 28px rgb(0 0 0 / 42%) !important;
   overflow-y: auto !important;
   overflow-x: hidden !important;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
   z-index: 95 !important;
   transform: translate3d(0, 0, 0);
-  animation: mobile-drawer-up 180ms cubic-bezier(0.22, 1, 0.36, 1);
+  animation: mobile-drawer-up 250ms var(--mobile-ease-out);
+}
+
+:is(.android-app, .ios-app) :is(#context-menu, #playlist-menu, #eq-presets-menu, #player-more-menu).is-closing {
+  pointer-events: none !important;
+  animation: mobile-drawer-down 170ms var(--mobile-ease-in) forwards !important;
 }
 
 :is(.android-app, .ios-app) #profile-popover {
   display: block;
-  transform: translate3d(0, 100%, 0) !important;
+  opacity: 0;
+  transform: translate3d(0, 28px, 0);
   pointer-events: none;
   visibility: hidden;
   animation: none !important;
-  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1), visibility 200ms ease;
+  transition: transform 170ms var(--mobile-ease-in), opacity 170ms var(--mobile-ease-in), visibility 170ms ease;
 }
 
 :is(.android-app, .ios-app) #profile-popover.is-open {
-  transform: translate3d(0, 0, 0) !important;
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
   pointer-events: auto;
   visibility: visible;
+  transition: transform 250ms var(--mobile-ease-out), opacity 250ms var(--mobile-ease-out), visibility 0s linear;
 }
 
 :is(.android-app, .ios-app) :is(#context-menu, #playlist-menu, #eq-presets-menu, #profile-popover, #player-more-menu, #wave-pills, .mobile-player-subsheet).is-sheet-swiping {
@@ -403,8 +465,25 @@
 }
 
 @keyframes mobile-drawer-up {
-  from { transform: translate3d(0, 100%, 0); }
-  to { transform: translate3d(0, 0, 0); }
+  from {
+    opacity: 0;
+    transform: translate3d(0, 28px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes mobile-drawer-down {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(0, 28px, 0);
+  }
 }
 
 :is(.android-app, .ios-app) :is(#context-menu, #playlist-menu, #player-more-menu) :is(.ctx-item, .player-more-item) {
@@ -454,12 +533,40 @@
   margin: 0 !important;
   padding: 0 !important;
   gap: 0 !important;
-  transform: translate3d(0, 14px, 0) !important;
+  opacity: 0;
+  transform: translate3d(0, 28px, 0);
   overflow: hidden !important;
+  will-change: transform, opacity;
+  transition: transform 170ms var(--mobile-ease-in), opacity 170ms var(--mobile-ease-in);
 }
 
 :is(.android-app, .ios-app) #wave-pills.wave-settings-popover.is-expanded {
-  transform: translate3d(0, 0, 0) !important;
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
+  transition: transform 250ms var(--mobile-ease-out), opacity 250ms var(--mobile-ease-out);
+}
+
+:is(.android-app, .ios-app) #wave-pills.wave-settings-popover.is-closing {
+  opacity: 0;
+  transform: translate3d(0, 28px, 0);
+  pointer-events: none;
+  transition: transform 170ms var(--mobile-ease-in), opacity 170ms var(--mobile-ease-in);
+}
+
+:is(.android-app, .ios-app) #wave-pills[data-wave-tab="wave"] [data-wave-tab-panel="wave"],
+:is(.android-app, .ios-app) #wave-pills[data-wave-tab="visual"] [data-wave-tab-panel="visual"] {
+  animation: mobile-wave-tab-in 160ms var(--mobile-ease-out);
+}
+
+@keyframes mobile-wave-tab-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
 }
 
 :is(.android-app, .ios-app) #wave-pills .wave-settings-header {
@@ -509,7 +616,9 @@
   flex: 1 1 auto !important;
   min-height: 0 !important;
   overflow-y: auto !important;
+  overscroll-behavior: contain;
   -webkit-overflow-scrolling: touch;
+  contain: layout paint;
   padding: 4px 16px max(28px, calc(20px + env(safe-area-inset-bottom, 0px))) !important;
 }
 
@@ -549,7 +658,17 @@
 }
 
 :is(.android-app, .ios-app) #wave-pills::backdrop {
+  background: rgb(5 4 9 / 0%);
+  transition: background-color 170ms var(--mobile-ease-in);
+}
+
+:is(.android-app, .ios-app) #wave-pills.is-expanded::backdrop {
   background: rgb(5 4 9 / 64%);
+  transition: background-color 250ms var(--mobile-ease-out);
+}
+
+:is(.android-app, .ios-app) #wave-pills.is-closing::backdrop {
+  background: rgb(5 4 9 / 0%);
 }
 
 :is(.android-app, .ios-app) .mobile-player-subsheet {
@@ -561,77 +680,324 @@
   padding-top: 4px;
 }
 
-/* --- 4. Единый полноэкранный плеер со встроенной вкладкой «Текст» --- */
+/* --- 4. Чистый мобильный плеер + двухрежимный текст (Inline & Fullscreen) --- */
+:is(.android-app, .ios-app) .mobile-ctx-hidden {
+  display: none !important;
+}
+
+:is(.android-app, .ios-app) .mobile-player-backdrop {
+  background:
+    radial-gradient(ellipse 95% 65% at 50% 14%, color-mix(in srgb, var(--lyrics-glow, #513669) 82%, transparent), transparent 76%),
+    linear-gradient(180deg, color-mix(in srgb, var(--lyrics-glow, #38254a) 42%, var(--lyrics-base, #15121d)) 0%, var(--lyrics-base, #110e17) 64%, #09070d 100%);
+}
+
 :is(.android-app, .ios-app) .mobile-player-header {
+  display: grid;
+  grid-template-columns: 42px minmax(0, 1fr) 42px;
   align-items: center;
   gap: 8px;
+  min-height: 44px;
 }
 
-:is(.android-app, .ios-app) .mobile-player-header-center {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 4px;
-}
-
-:is(.android-app, .ios-app) .mobile-player-mode-switch {
-  display: inline-grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  padding: 3px;
-  border-radius: 999px;
-  background: rgb(255 255 255 / 12%);
-  border: 1px solid rgb(255 255 255 / 12%);
-  min-width: 148px;
-}
-
-:is(.android-app, .ios-app) .mobile-player-mode-btn {
-  min-height: 30px;
-  padding: 0 14px;
-  border: 0;
-  border-radius: 999px;
+:is(.android-app, .ios-app) .mobile-player-header :is(#mobile-player-close, #mobile-player-queue-btn) {
   background: transparent;
-  color: rgb(255 255 255 / 72%);
-  font: inherit;
-  font-size: 13px;
-  font-weight: 620;
-  transition: background-color 150ms ease, color 150ms ease;
+  border: 0;
+  box-shadow: none;
+  color: rgb(255 255 255 / 88%);
 }
 
-:is(.android-app, .ios-app) .mobile-player-mode-btn[aria-selected="true"] {
-  background: rgb(255 255 255 / 22%);
-  color: #fff;
+:is(.android-app, .ios-app) .mobile-player-header.is-lyrics-hidden,
+:is(.android-app, .ios-app) .mobile-player-stage.is-lyrics-hidden,
+:is(.android-app, .ios-app) .mobile-player-sections.is-lyrics-hidden {
+  display: none !important;
 }
 
 :is(.android-app, .ios-app) .mobile-player-heading {
-  font-size: 11.5px;
-  font-weight: 500;
-  color: rgb(255 255 255 / 66%);
+  font-size: 13.5px;
+  font-weight: 640;
+  color: rgb(255 255 255 / 86%);
   margin: 0;
   max-width: 100%;
+  text-align: center;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
+/* Режим 1: встроенный текст (Inline Lyrics) на месте обложки */
+:is(.android-app, .ios-app) .mobile-player-cover-wrap {
+  position: relative;
+  overflow: hidden;
+  border-radius: 18px;
+  background: color-mix(in srgb, var(--lyrics-base, #15121d) 82%, transparent);
+}
+
+:is(.android-app, .ios-app) .mobile-player-cover-wrap :is(#mobile-player-cover, #mobile-player-cover-fallback) {
+  transition: opacity 200ms var(--mobile-ease-out), transform 200ms var(--mobile-ease-out);
+}
+
+:is(.android-app, .ios-app) #mobile-player-overlay[data-inline-lyrics="true"] .mobile-player-cover-wrap :is(#mobile-player-cover, #mobile-player-cover-fallback) {
+  opacity: 0;
+  transform: scale(0.96);
+  pointer-events: none;
+}
+
+:is(.android-app, .ios-app) #mobile-player-overlay[data-inline-lyrics="true"]:has(#mobile-player-shot.is-visible) .mobile-player-cover-wrap {
+  opacity: 1;
+}
+
+:is(.android-app, .ios-app) .mobile-player-inline-lyrics {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 46px 20px 24px;
+  border-radius: inherit;
+  background:
+    radial-gradient(ellipse 90% 80% at 50% 20%, color-mix(in srgb, var(--lyrics-glow, #513669) 70%, transparent), transparent 78%),
+    color-mix(in srgb, var(--lyrics-base, #15121d) 86%, #000);
+  border: 1px solid rgb(255 255 255 / 12%);
+  opacity: 0;
+  transform: scale(0.96);
+  pointer-events: none;
+  transition: opacity 200ms var(--mobile-ease-out), transform 200ms var(--mobile-ease-out);
+}
+
+:is(.android-app, .ios-app) #mobile-player-overlay[data-inline-lyrics="true"] .mobile-player-inline-lyrics {
+  opacity: 1;
+  transform: scale(1);
+  pointer-events: auto;
+}
+
+:is(.android-app, .ios-app) .mobile-player-inline-expand {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 4;
+  width: 34px;
+  height: 34px;
+  border: 0;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: rgb(255 255 255 / 14%);
+  color: #fff;
+  transition: transform 90ms var(--mobile-ease-press), background-color 140ms ease;
+}
+
+:is(.android-app, .ios-app) .mobile-player-inline-expand svg {
+  width: 16px;
+  height: 16px;
+}
+
+:is(.android-app, .ios-app) .mobile-player-inline-expand:active {
+  transform: scale(0.92);
+}
+
+:is(.android-app, .ios-app) .mobile-player-inline-lyrics-content {
+  width: 100%;
+  max-height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  overflow: hidden;
+}
+
+:is(.android-app, .ios-app) .mobile-player-inline-lyrics-content.is-plain {
+  justify-content: flex-start;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+  gap: 10px;
+  padding: 6px 0 14px;
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0%, black 12%, black 84%, transparent 100%);
+  mask-image: linear-gradient(to bottom, transparent 0%, black 12%, black 84%, transparent 100%);
+}
+
+:is(.android-app, .ios-app) .mobile-player-inline-lyrics-content.is-plain::-webkit-scrollbar {
+  display: none;
+}
+
+:is(.android-app, .ios-app) .mobile-inline-lyric-line {
+  margin: 0;
+  font-size: clamp(19px, 5.4vw, 24px);
+  line-height: 1.28;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  color: #fff;
+  text-wrap: balance;
+  animation: mobile-inline-line-in 200ms var(--mobile-ease-out);
+}
+
+:is(.android-app, .ios-app) .mobile-inline-lyric-line.is-waiting {
+  color: rgb(255 255 255 / 72%);
+}
+
+:is(.android-app, .ios-app) .mobile-inline-lyric-line.is-status {
+  font-size: 16px;
+  font-weight: 620;
+  color: rgb(255 255 255 / 66%);
+}
+
+:is(.android-app, .ios-app) .mobile-inline-lyric-plain {
+  margin: 0;
+  font-size: clamp(16px, 4.4vw, 19px);
+  line-height: 1.38;
+  font-weight: 700;
+  color: rgb(255 255 255 / 90%);
+  text-align: center;
+}
+
+@keyframes mobile-inline-line-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* 3 компактные пилюли-иконки под кнопками управления */
+:is(.android-app, .ios-app) .mobile-player-secondary-actions.mobile-player-pill-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding-top: 2px;
+}
+
+:is(.android-app, .ios-app) .mobile-player-pill-btn {
+  width: 64px;
+  min-width: 56px;
+  height: 44px;
+  min-height: 44px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid rgb(255 255 255 / 12%);
+  background: rgb(255 255 255 / 8%);
+  color: rgb(255 255 255 / 86%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: transform 90ms var(--mobile-ease-press), background-color 160ms ease, border-color 160ms ease, color 160ms ease;
+}
+
+:is(.android-app, .ios-app) .mobile-player-pill-btn svg {
+  width: 20px;
+  height: 20px;
+}
+
+:is(.android-app, .ios-app) .mobile-player-pill-btn.mobile-player-pill-center {
+  width: 72px;
+}
+
+:is(.android-app, .ios-app) .mobile-player-pill-btn[aria-pressed="true"],
+:is(.android-app, .ios-app) .mobile-player-pill-btn.is-active {
+  border-color: rgb(255 255 255 / 62%);
+  background: rgb(255 255 255 / 18%);
+  color: #fff;
+}
+
+:is(.android-app, .ios-app) .mobile-player-pill-btn.is-added {
+  border-color: color-mix(in srgb, var(--accent-color, #ffdb36) 65%, transparent);
+  color: var(--accent-color, #ffdb36);
+}
+
+/* Спокойная компактная плашка «Моя волна по треку» */
+:is(.android-app, .ios-app) .mobile-player-wave-banner {
+  padding: 10px 14px;
+  border-radius: 14px;
+  border: 1px solid rgb(255 255 255 / 8%);
+  background: linear-gradient(120deg, color-mix(in srgb, var(--lyrics-glow, #513669) 34%, rgb(255 255 255 / 4%)), rgb(255 255 255 / 3%));
+  grid-template-columns: 28px minmax(0, 1fr) auto;
+  gap: 10px;
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+:is(.android-app, .ios-app) .mobile-player-wave-banner-icon {
+  width: 28px;
+  height: 28px;
+  background: rgb(255 255 255 / 12%);
+  color: #fff;
+}
+
+:is(.android-app, .ios-app) .mobile-player-wave-banner-icon svg {
+  width: 15px;
+  height: 15px;
+}
+
+/* Режим 2: полноэкранный текст песни (Fullscreen Lyrics) */
 :is(.android-app, .ios-app) #mobile-player-overlay[data-player-mode="lyrics"] .mobile-player-scroll {
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  padding: 0;
+  gap: 0;
 }
 
 :is(.android-app, .ios-app) .mobile-player-lyrics-pane {
+  position: relative;
   flex: 1;
   min-height: 0;
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 6px 18px max(16px, calc(10px + env(safe-area-inset-bottom, 0px)));
+  gap: 8px;
+  padding: max(12px, env(safe-area-inset-top, 0px)) 20px max(18px, calc(12px + env(safe-area-inset-bottom, 0px)));
+  opacity: 0;
+  transform: translate3d(0, 18px, 0) scale(0.985);
+  will-change: transform, opacity;
+  transition: transform 170ms var(--mobile-ease-in), opacity 170ms var(--mobile-ease-in);
+}
+
+:is(.android-app, .ios-app) .mobile-player-lyrics-pane.is-open {
+  opacity: 1;
+  transform: translate3d(0, 0, 0) scale(1);
+  transition: transform 250ms var(--mobile-ease-out), opacity 250ms var(--mobile-ease-out);
+}
+
+:is(.android-app, .ios-app) .mobile-player-lyrics-pane.is-closing {
+  opacity: 0;
+  transform: translate3d(0, 18px, 0) scale(0.985);
+  pointer-events: none;
+  transition: transform 170ms var(--mobile-ease-in), opacity 170ms var(--mobile-ease-in);
 }
 
 :is(.android-app, .ios-app) .mobile-player-lyrics-pane.hidden {
   display: none !important;
+}
+
+:is(.android-app, .ios-app) .mobile-player-lyrics-collapse {
+  position: absolute;
+  top: max(12px, env(safe-area-inset-top, 0px));
+  right: 18px;
+  z-index: 6;
+  width: 38px;
+  height: 38px;
+  border: 0;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: rgb(255 255 255 / 14%);
+  color: #fff;
+  transition: transform 90ms var(--mobile-ease-press), background-color 140ms ease;
+}
+
+:is(.android-app, .ios-app) .mobile-player-lyrics-collapse svg {
+  width: 18px;
+  height: 18px;
+}
+
+:is(.android-app, .ios-app) .mobile-player-lyrics-collapse:active {
+  transform: scale(0.92);
 }
 
 :is(.android-app, .ios-app) .mobile-player-lyrics-body {
@@ -642,55 +1008,112 @@
   overflow: hidden;
 }
 
+/* Полностью скрываем подсказку «Нажмите на строку для перемотки» на мобильном */
+:is(.android-app, .ios-app) .mobile-player-lyrics-body .lyrics-hint {
+  display: none !important;
+}
+
 :is(.android-app, .ios-app) .mobile-player-lyrics-body .lyrics-body {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 18px 0 36px;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+  padding: 58px 4px 72px;
   display: flex;
   flex-direction: column;
-  gap: 14px;
-  text-align: left;
-  -webkit-overflow-scrolling: touch;
+  gap: 18px;
+  text-align: center;
+  align-items: center;
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0%, black 12%, black 80%, transparent 100%);
+  mask-image: linear-gradient(to bottom, transparent 0%, black 12%, black 80%, transparent 100%);
+}
+
+:is(.android-app, .ios-app) .mobile-player-lyrics-body .lyrics-body::-webkit-scrollbar {
+  display: none;
 }
 
 :is(.android-app, .ios-app) .mobile-player-lyrics-body .lyric-line {
-  font-size: 21px;
-  line-height: 1.38;
-  font-weight: 680;
-  color: rgb(255 255 255 / 44%);
-  text-align: left;
+  width: 100%;
+  font-size: clamp(24px, 6.8vw, 32px);
+  line-height: 1.22;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  text-align: center;
   background: transparent;
   border: 0;
   padding: 2px 0;
-  transition: color 180ms ease, transform 180ms ease;
-}
-
-:is(.android-app, .ios-app) .mobile-player-lyrics-body .lyric-line.is-near {
-  color: rgb(255 255 255 / 66%);
-}
-
-:is(.android-app, .ios-app) .mobile-player-lyrics-body .lyric-line.active {
   color: #fff;
-  transform: scale(1.02);
-  transform-origin: left center;
+  transition: opacity 220ms var(--mobile-ease-out), transform 220ms var(--mobile-ease-out), color 220ms var(--mobile-ease-out);
 }
 
+:is(.android-app, .ios-app) .mobile-player-lyrics-body .lyric-line.seekable {
+  opacity: 0.34;
+  transform: scale(0.96);
+  transform-origin: center center;
+}
+
+:is(.android-app, .ios-app) .mobile-player-lyrics-body .lyric-line.seekable.is-near {
+  opacity: 0.42;
+}
+
+:is(.android-app, .ios-app) .mobile-player-lyrics-body .lyric-line.seekable.active {
+  opacity: 1;
+  color: #fff;
+  transform: scale(1);
+}
+
+:is(.android-app, .ios-app) .mobile-player-lyrics-body .lyric-line.plain {
+  color: rgb(255 255 255 / 90%);
+  opacity: 1;
+  font-size: clamp(21px, 5.8vw, 26px);
+  font-weight: 760;
+  line-height: 1.3;
+}
+
+/* Лёгкий компактный мини-плеер в полноэкранном тексте (без рамки и полосы прогресса) */
 :is(.android-app, .ios-app) .mobile-player-lyrics-footer {
   flex: none;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 10px 12px;
-  border-radius: 16px;
-  background: rgb(0 0 0 / 34%);
-  border: 1px solid rgb(255 255 255 / 12%);
+  display: block;
+  padding: 10px 4px 2px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
 }
 
 :is(.android-app, .ios-app) .mobile-player-lyrics-meta {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
+}
+
+:is(.android-app, .ios-app) .mobile-player-lyrics-art {
+  width: 42px;
+  height: 42px;
+  flex: none;
+  border-radius: 10px;
+  overflow: hidden;
+  display: grid;
+  place-items: center;
+  background: rgb(255 255 255 / 10%);
+  color: rgb(255 255 255 / 72%);
+}
+
+:is(.android-app, .ios-app) .mobile-player-lyrics-art img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+:is(.android-app, .ios-app) .mobile-player-lyrics-art img:not(.hidden) + svg {
+  display: none;
+}
+
+:is(.android-app, .ios-app) .mobile-player-lyrics-art svg {
+  width: 20px;
+  height: 20px;
 }
 
 :is(.android-app, .ios-app) .mobile-player-lyrics-copy {
@@ -699,8 +1122,8 @@
 }
 
 :is(.android-app, .ios-app) .mobile-player-lyrics-title {
-  font-size: 14px;
-  font-weight: 680;
+  font-size: 14.5px;
+  font-weight: 700;
   color: #fff;
   white-space: nowrap;
   overflow: hidden;
@@ -708,8 +1131,8 @@
 }
 
 :is(.android-app, .ios-app) .mobile-player-lyrics-artist {
-  font-size: 12px;
-  color: rgb(255 255 255 / 68%);
+  font-size: 12.5px;
+  color: rgb(255 255 255 / 66%);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -753,6 +1176,124 @@
 }
 
 /* --- 5. Мобильный экран настроек списком (drill-down) --- */
+:is(.android-app, .ios-app) #settings-modal {
+  opacity: 0;
+  transform: translate3d(0, 24px, 0);
+  will-change: transform, opacity;
+  transition: transform 170ms var(--mobile-ease-in), opacity 170ms var(--mobile-ease-in);
+}
+
+:is(.android-app, .ios-app) #settings-modal[open].is-open {
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
+  transition: transform 250ms var(--mobile-ease-out), opacity 250ms var(--mobile-ease-out);
+}
+
+:is(.android-app, .ios-app) #settings-modal[open].is-closing {
+  opacity: 0;
+  transform: translate3d(0, 24px, 0);
+  pointer-events: none;
+  transition: transform 170ms var(--mobile-ease-in), opacity 170ms var(--mobile-ease-in);
+}
+
+:is(.android-app, .ios-app) #settings-modal::backdrop {
+  background: rgb(6 5 10 / 0%);
+  transition: background-color 170ms var(--mobile-ease-in);
+}
+
+:is(.android-app, .ios-app) #settings-modal[open].is-open::backdrop {
+  background: rgb(6 5 10 / 76%);
+  transition: background-color 250ms var(--mobile-ease-out);
+}
+
+:is(.android-app, .ios-app) #settings-modal[open].is-closing::backdrop {
+  background: rgb(6 5 10 / 0%);
+}
+
+:is(.android-app, .ios-app) #settings-modal[data-mobile-settings-dir="forward"] .settings-scroll {
+  animation: mobile-settings-forward 200ms var(--mobile-ease-out);
+}
+
+:is(.android-app, .ios-app) #settings-modal[data-mobile-settings-dir="back"] .mobile-settings-index {
+  animation: mobile-settings-back 200ms var(--mobile-ease-out);
+}
+
+@keyframes mobile-settings-forward {
+  from {
+    opacity: 0;
+    transform: translate3d(18px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes mobile-settings-back {
+  from {
+    opacity: 0;
+    transform: translate3d(-14px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+:is(.android-app, .ios-app) #eq-modal.modal-backdrop {
+  background: rgb(6 5 10 / 0%);
+  transition: background-color 170ms var(--mobile-ease-in);
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+
+:is(.android-app, .ios-app) #eq-modal.modal-backdrop.is-open {
+  background: rgb(6 5 10 / 76%);
+  transition: background-color 250ms var(--mobile-ease-out);
+}
+
+:is(.android-app, .ios-app) #eq-modal.modal-backdrop.is-closing {
+  background: rgb(6 5 10 / 0%);
+  pointer-events: none;
+}
+
+:is(.android-app, .ios-app) #eq-modal .eq-card {
+  opacity: 0;
+  transform: translate3d(0, 24px, 0);
+  will-change: transform, opacity;
+  transition: transform 170ms var(--mobile-ease-in), opacity 170ms var(--mobile-ease-in);
+}
+
+:is(.android-app, .ios-app) #eq-modal.is-open .eq-card {
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
+  transition: transform 250ms var(--mobile-ease-out), opacity 250ms var(--mobile-ease-out);
+}
+
+:is(.android-app, .ios-app) #eq-modal.is-closing .eq-card {
+  opacity: 0;
+  transform: translate3d(0, 24px, 0);
+  transition: transform 170ms var(--mobile-ease-in), opacity 170ms var(--mobile-ease-in);
+}
+
+:is(.android-app, .ios-app) .mobile-player-overlay {
+  transition: transform 170ms var(--mobile-ease-in);
+  will-change: transform;
+}
+
+:is(.android-app, .ios-app) .mobile-player-overlay.is-open {
+  transform: translate3d(0, 0, 0);
+  transition: transform 250ms var(--mobile-ease-out);
+}
+
+:is(.android-app, .ios-app) .mobile-player-overlay:not(.is-open) {
+  transform: translate3d(0, 100%, 0);
+}
+
+:is(.android-app, .ios-app) .mobile-player-overlay.is-swiping {
+  transition: none !important;
+}
+
 :is(.android-app, .ios-app) #settings-modal .settings-nav {
   display: none !important;
 }
@@ -771,6 +1312,9 @@
   gap: 10px;
   padding: 14px 14px max(40px, calc(28px + env(safe-area-inset-bottom, 0px)));
   overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  contain: layout paint;
   flex: 1;
 }
 
@@ -783,24 +1327,27 @@
   min-height: 64px;
   padding: 11px 14px;
   border-radius: 18px;
-  border: 1px solid rgba(255, 255, 255, 0.06);
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.055), rgba(255, 255, 255, 0.028));
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 8px 22px rgba(0, 0, 0, 0.24);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  background: rgba(255, 255, 255, 0.045);
+  box-shadow: none;
   color: var(--text);
   font: inherit;
   text-align: left;
-  transition: transform 120ms ease, background-color 140ms ease;
+  transition: transform 90ms var(--mobile-ease-press), background-color 140ms ease;
 }
 
 :is(.android-app, .ios-app) #settings-modal .settings-scroll {
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  contain: layout paint;
   padding-bottom: max(40px, calc(28px + env(safe-area-inset-bottom, 0px))) !important;
 }
 
 :is(.android-app, .ios-app) #settings-modal .settings-group {
   border-radius: 18px;
-  border: 1px solid rgba(255, 255, 255, 0.06);
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.045), rgba(255, 255, 255, 0.02));
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  background: rgba(255, 255, 255, 0.035);
+  box-shadow: none;
 }
 
 :is(.android-app, .ios-app) #settings-modal .toggle-switch input:checked + .toggle-track {
@@ -813,24 +1360,27 @@
 }
 
 :is(.android-app, .ios-app) #eq-modal .eq-scroll {
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  contain: layout paint;
   padding-bottom: max(40px, calc(28px + env(safe-area-inset-bottom, 0px))) !important;
 }
 
 :is(.android-app, .ios-app) #eq-modal .modal-card {
   background: var(--mobile-sheet-bg, #101016);
   border: 1px solid rgba(255, 255, 255, 0.08);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 24px 60px rgba(0, 0, 0, 0.65);
+  box-shadow: none;
 }
 
 :is(.android-app, .ios-app) body.liquid-glass-on :is(.track-capsule, .mobile-settings-index-row, #settings-modal .settings-group) {
   border-color: rgba(255, 255, 255, 0.14);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2), 0 12px 28px rgba(0, 0, 0, 0.34);
+  box-shadow: none;
   -webkit-backdrop-filter: none !important;
   backdrop-filter: none !important;
 }
 
 :is(.android-app, .ios-app) .mobile-settings-index-row:active {
-  transform: scale(0.985);
+  transform: scale(0.98);
 }
 
 :is(.android-app, .ios-app) .mobile-settings-index-icon {
@@ -914,7 +1464,36 @@
   gap: 10px;
   grid-template-columns: 46px minmax(0, 1fr) auto !important;
   border-radius: 12px;
-  transition: transform 160ms ease, background-color 140ms ease;
+  transition: transform 90ms var(--mobile-ease-press), background-color 140ms ease;
+}
+
+:is(.android-app, .ios-app) .track-row:active:not(.is-row-swiping),
+:is(.android-app, .ios-app) :is(.card, .collection-card, .collection-track-tile, .ctx-item, .player-more-item, .mobile-player-list-row):active:not(.is-queue-swiping):not(.is-queue-dragging) {
+  transform: scale(0.98);
+}
+
+:is(.android-app, .ios-app) :is(.wave-filter, .wave-tab-btn, .wave-settings-button, .wave-settings-close, .wave-settings-reset, .wave-hdr-icon-btn, .mobile-search-chip, .mobile-player-mode-btn, .mobile-player-lyrics-play-btn, .icon-btn, .transport-btn, .mobile-wave-pause-btn, #btn-np-like, #mobile-player-lyrics-like) {
+  transition: transform 90ms var(--mobile-ease-press), opacity 140ms ease, background-color 140ms ease, color 140ms ease;
+}
+
+:is(.android-app, .ios-app) :is(.wave-filter, .wave-tab-btn, .wave-settings-button, .wave-settings-close, .wave-settings-reset, .wave-hdr-icon-btn, .mobile-search-chip, .mobile-player-mode-btn, .mobile-player-lyrics-play-btn, .icon-btn, .transport-btn, .mobile-wave-pause-btn, #btn-np-like, #mobile-player-lyrics-like):active {
+  transform: scale(0.95);
+}
+
+/* Мягкая смена экранов нижней навигации (не затрагивает unloadHiddenScreenImages/restoreScreenImages). */
+:is(.android-app, .ios-app) :is(#wave-view, #landing-view, #collection-view, #queue-panel, #search-panel):not(.hidden) {
+  animation: mobile-view-enter 170ms var(--mobile-ease-out);
+}
+
+@keyframes mobile-view-enter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
 }
 
 :is(.android-app, .ios-app) .track-row.has-playlist-action {
@@ -1181,16 +1760,69 @@
 :is(.android-app, .ios-app) #mobile-player-queue-list {
   overflow-x: hidden;
   overflow-y: auto;
+  display: grid;
+  gap: 6px;
 }
 
 :is(.android-app, .ios-app) #mobile-player-queue-list .mobile-player-list-row {
   position: relative;
+  display: grid !important;
+  grid-template-columns: 46px minmax(0, 1fr) 36px !important;
+  align-items: center !important;
+  gap: 12px !important;
+  width: 100%;
+  min-height: 58px;
+  padding: 6px 8px;
+  border-radius: 12px;
   overflow: visible;
-  transition: transform 160ms ease, background-color 140ms ease;
+  contain: none;
+  transition: transform 160ms var(--mobile-ease-out), background-color 140ms ease;
+}
+
+:is(.android-app, .ios-app) #mobile-player-queue-list .mobile-player-list-row:has(> .mobile-queue-drag-handle) {
+  grid-template-columns: 28px 46px minmax(0, 1fr) 36px !important;
+}
+
+:is(.android-app, .ios-app) #mobile-player-queue-list .mobile-player-list-row.is-active {
+  background: color-mix(in srgb, var(--accent-tint) 90%, rgb(255 255 255 / 8%));
+  border: 1px solid rgb(255 255 255 / 8%);
+}
+
+:is(.android-app, .ios-app) #mobile-player-queue-list .mobile-player-row-cover {
+  width: 46px;
+  height: 46px;
+  flex: none;
+}
+
+:is(.android-app, .ios-app) #mobile-player-queue-list .mobile-player-row-text {
+  min-width: 0;
+  text-align: left;
+  justify-self: stretch;
+  margin: 0;
+}
+
+:is(.android-app, .ios-app) #mobile-player-queue-list :is(.mobile-player-row-title, .mobile-player-row-sub) {
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+:is(.android-app, .ios-app) #mobile-player-queue-list .mobile-player-row-action {
+  width: 36px;
+  height: 36px;
+  min-width: 36px;
+  padding: 0;
+  justify-self: end;
+  flex: none;
+}
+
+:is(.android-app, .ios-app) #mobile-player-queue-list .mobile-player-row-action:disabled {
+  opacity: 0.28;
 }
 
 :is(.android-app, .ios-app) .mobile-queue-drag-handle {
-  width: 36px;
+  width: 28px;
   height: 40px;
   flex: none;
   border: 0;
@@ -1200,6 +1832,7 @@
   place-items: center;
   touch-action: none;
   padding: 0;
+  justify-self: center;
 }
 
 :is(.android-app, .ios-app) .mobile-queue-drag-handle svg {
@@ -1280,4 +1913,88 @@
   font: inherit;
   font-size: 12.5px;
   font-weight: 680;
+}
+
+:is(.android-app, .ios-app) .mobile-offline-banner-btn:active {
+  transform: scale(0.95);
+}
+
+/* Уважение системной настройки уменьшенного движения (Android & iOS). */
+@media (prefers-reduced-motion: reduce) {
+  :is(.android-app, .ios-app) :is(
+    #sidebar-nav .nav-btn,
+    #sidebar-nav .nav-btn svg,
+    .topbar,
+    .mobile-sheet-backdrop,
+    #context-menu,
+    #playlist-menu,
+    #eq-presets-menu,
+    #profile-popover,
+    #player-more-menu,
+    #wave-pills.wave-settings-popover,
+    #wave-pills::backdrop,
+    #wave-pills [data-wave-tab-panel],
+    #settings-modal,
+    #settings-modal::backdrop,
+    #settings-modal .settings-scroll,
+    #settings-modal .mobile-settings-index,
+    .mobile-settings-index-row,
+    #eq-modal.modal-backdrop,
+    #eq-modal .eq-card,
+    .mobile-player-overlay,
+    .mobile-player-lyrics-pane,
+    .mobile-player-lyrics-collapse,
+    .mobile-player-inline-lyrics,
+    .mobile-player-inline-expand,
+    .mobile-inline-lyric-line,
+    .mobile-player-pill-btn,
+    .mobile-player-cover-wrap :is(#mobile-player-cover, #mobile-player-cover-fallback),
+    #wave-view,
+    #landing-view,
+    #collection-view,
+    #queue-panel,
+    #search-panel,
+    .track-row,
+    .card,
+    .collection-card,
+    .collection-track-tile,
+    .ctx-item,
+    .player-more-item,
+    .mobile-player-list-row,
+    .wave-filter,
+    .wave-tab-btn,
+    .wave-settings-button,
+    .wave-settings-close,
+    .wave-settings-reset,
+    .wave-hdr-icon-btn,
+    .mobile-search-chip,
+    .mobile-player-mode-btn,
+    .mobile-player-lyrics-play-btn,
+    .icon-btn,
+    .transport-btn,
+    .mobile-wave-pause-btn,
+    #btn-np-like,
+    #mobile-player-lyrics-like,
+    .mobile-offline-banner-btn,
+    .mobile-ptr-pill
+  ) {
+    transition: none !important;
+    animation: none !important;
+  }
+
+  :is(.android-app, .ios-app) :is(
+    button,
+    .nav-btn,
+    .wave-filter,
+    .mobile-settings-index-row,
+    .track-row,
+    .card,
+    .collection-card,
+    .collection-track-tile,
+    .ctx-item,
+    .player-more-item,
+    .mobile-player-list-row
+  ):active {
+    transform: none !important;
+  }
 }

@@ -4,12 +4,12 @@
 
 > Неофициальный некоммерческий клиент, не аффилированный с ООО «Яндекс». [Полное правовое уведомление](#правовое-уведомление)
 
-## Скачать (0.2.0)
+## Скачать (0.2.1)
 
-| Платформа | Релиз 0.2.0 |
+| Платформа | Релиз 0.2.1 |
 | --- | --- |
-| Windows x64 | [Портативный (.exe)](https://github.com/awiex/ym-desktop-beta/releases/download/v0.2.0/Sonata-Beta-windows-x64.exe) (13.2 МБ) |
-| Android 8.0 и новее, ARM64 | [Установщик (.apk)](https://github.com/awiex/ym-desktop-beta/releases/download/v0.2.0/Sonata-Beta-android-arm64.apk) (16.5 МБ) |
+| Windows x64 | [Портативный (.exe)](https://github.com/awiex/ym-desktop-beta/releases/download/v0.2.1/Sonata-Beta-windows-x64.exe) (13.3 МБ) |
+| Android 8.0 и новее, ARM64 | [Установщик (.apk)](https://github.com/awiex/ym-desktop-beta/releases/download/v0.2.1/Sonata-Beta-android-arm64.apk) (16.5 МБ) |
 
 Другие версии доступны в [Releases](https://github.com/awiex/ym-desktop-beta/releases). Установщики доступны для скачивания без входа в GitHub.
 
@@ -70,7 +70,7 @@ rustup target add x86_64-pc-windows-msvc
 cargo tauri build --bundles nsis -- --locked
 ~~~
 
-Установщик `Sonata Beta_0.2.0_x64-setup.exe` появится в `target/release/bundle/nsis/`.
+Установщик `Sonata Beta_0.2.1_x64-setup.exe` появится в `target/release/bundle/nsis/`.
 
 ## Android ARM64
 
@@ -96,4 +96,4 @@ $apk = 'src-tauri/gen/android/app/build/outputs/apk/universal/release/app-univer
 & $signer verify --verbose 'Sonata-Beta-android-arm64.apk'
 ~~~
 
-APK в релизе `0.2.0` подписан отдельным релизным keystore (`CN=Sonata Beta, O=awiex, C=RU`, APK Signature Scheme v2/v3, SHA-256 сертификата: `ad56481fe46b5b14bcb11de9fa48fdd78c5c0cf97f7495b18bc32422cde7bc95`). Для обновления поверх установленной версии Android требуется тот же ключ подписи.
+APK в релизах `0.2.0+` подписан отдельным релизным keystore (`CN=Sonata Beta, O=awiex, C=RU`, APK Signature Scheme v2/v3, SHA-256 сертификата: `ad56481fe46b5b14bcb11de9fa48fdd78c5c0cf97f7495b18bc32422cde7bc95`). Для обновления поверх установленной версии Android требуется тот же ключ подписи.

@@ -14,22 +14,28 @@
   const profileSlot = document.getElementById("mobile-topbar-profile-slot");
   const sheetBackdrop = document.getElementById("mobile-sheet-backdrop");
 
-  const mpTabCover = document.getElementById("mobile-player-tab-cover");
-  const mpTabLyrics = document.getElementById("mobile-player-tab-lyrics");
   const mpStage = document.getElementById("mobile-player-stage");
   const mpSections = mp.overlay?.querySelector(".mobile-player-sections") || null;
+  const mpHeader = mp.overlay?.querySelector(".mobile-player-header") || null;
   const mpLyricsPane = document.getElementById("mobile-player-lyrics-pane");
+  const mpLyricsCollapse = document.getElementById("mobile-player-lyrics-collapse");
   const mpLyricsBody = document.getElementById("mobile-player-lyrics-body");
+  const mpLyricsCover = document.getElementById("mobile-player-lyrics-cover");
   const mpLyricsTitle = document.getElementById("mobile-player-lyrics-title");
   const mpLyricsArtist = document.getElementById("mobile-player-lyrics-artist");
   const mpLyricsLike = document.getElementById("mobile-player-lyrics-like");
   const mpLyricsPlay = document.getElementById("mobile-player-lyrics-play");
-  const mpLyricsFill = document.getElementById("mobile-player-lyrics-progress-fill");
+  const mpInlineCard = document.getElementById("mobile-player-inline-lyrics");
+  const mpInlineContent = document.getElementById("mobile-player-inline-lyrics-content");
+  const mpInlineExpand = document.getElementById("mobile-player-inline-expand");
 
   const lyricsPanelHome = el.lyricsBody?.parentElement || el.lyricsPanel;
   const islandEl = document.getElementById("media-island");
   if (islandEl) islandEl.hidden = true;
   if (el.btnMobileWaveSearch) el.btnMobileWaveSearch.hidden = true;
+
+  // Гарантирует мгновенное срабатывание :active в iOS WKWebView без задержки.
+  document.addEventListener("touchstart", () => {}, { passive: true });
 
   // Переносим единый триггер профиля в верхнюю шапку (логика renderProfile не меняется).
   if (profileSlot && el.profileTrigger) {
@@ -41,10 +47,20 @@
   const navStack = [];
   let restoringFromBack = false;
   let mobileLyricsMode = false;
+  let inlineLyricsMode = false;
+  let lyricsPaneCloseTimer = null;
+  let openedMoreFromMobilePlayer = false;
+  let lastInlineLineKey = "";
+  let mobileSleepMenuItem = null;
+  let currentSleepLabel = "Таймер";
+  let currentSleepActive = false;
   let mobileSettingsPage = "index";
   let settingsOpenedFromProfile = false;
   let lastSettingsTrigger = null;
   const openSheets = new Set();
+  const sheetCloseTimers = new WeakMap();
+  const reducedMotionQuery = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+  const isReducedMotion = () => Boolean(reducedMotionQuery?.matches);
   const trackRowMeta = new WeakMap();
   let suppressNextClickUntil = 0;
 
@@ -322,26 +338,101 @@
   }
 
   // --- Единая система нижних шторок (bottom sheets) ---
+  let backdropHideTimer = null;
+
   function syncSheetBackdrop() {
     if (!sheetBackdrop) return;
     const anyOpen = openSheets.size > 0;
-    sheetBackdrop.classList.toggle("hidden", !anyOpen);
+    clearTimeout(backdropHideTimer);
+    backdropHideTimer = null;
+    if (anyOpen) {
+      sheetBackdrop.classList.remove("hidden");
+      requestAnimationFrame(() => {
+        if (openSheets.size > 0) sheetBackdrop.classList.add("is-open");
+      });
+    } else {
+      sheetBackdrop.classList.remove("is-open");
+      if (isReducedMotion()) {
+        sheetBackdrop.classList.add("hidden");
+      } else {
+        backdropHideTimer = setTimeout(() => {
+          backdropHideTimer = null;
+          if (openSheets.size === 0) sheetBackdrop.classList.add("hidden");
+        }, 190);
+      }
+    }
     document.body.classList.toggle("mobile-sheet-open", anyOpen);
+  }
+
+  function cancelSheetClose(sheet) {
+    const timer = sheetCloseTimers.get(sheet);
+    if (timer) {
+      clearTimeout(timer);
+      sheetCloseTimers.delete(sheet);
+    }
+    sheet.classList.remove("is-closing");
   }
 
   function markSheetOpen(sheet) {
     if (!sheet) return;
+    cancelSheetClose(sheet);
     openSheets.add(sheet);
     syncSheetBackdrop();
   }
 
   function markSheetClosed(sheet) {
     if (!sheet) return;
+    cancelSheetClose(sheet);
     openSheets.delete(sheet);
     sheet.classList.remove("is-sheet-swiping");
     sheet.style.transform = "";
     syncSheetBackdrop();
   }
+
+  hooks.animateSheetClose = (sheet, finish) => {
+    if (!sheet) return false;
+    if (sheet.classList.contains("hidden")) {
+      markSheetClosed(sheet);
+      return false;
+    }
+    if (isReducedMotion()) {
+      finish?.();
+      markSheetClosed(sheet);
+      return true;
+    }
+    cancelSheetClose(sheet);
+    openSheets.delete(sheet);
+    syncSheetBackdrop();
+    sheet.classList.remove("is-sheet-swiping");
+    sheet.style.transform = "";
+    sheet.classList.add("is-closing");
+
+    let done = false;
+    const finalize = () => {
+      if (done) return;
+      done = true;
+      const timer = sheetCloseTimers.get(sheet);
+      if (timer) {
+        clearTimeout(timer);
+        sheetCloseTimers.delete(sheet);
+      }
+      sheet.removeEventListener("transitionend", onEnd);
+      sheet.removeEventListener("animationend", onEnd);
+      if (sheet.classList.contains("is-closing")) {
+        sheet.classList.remove("is-closing");
+        finish?.();
+      }
+    };
+    const onEnd = (event) => {
+      if (event.target === sheet && (!event.propertyName || event.propertyName === "transform")) {
+        finalize();
+      }
+    };
+    sheet.addEventListener("transitionend", onEnd);
+    sheet.addEventListener("animationend", onEnd);
+    sheetCloseTimers.set(sheet, setTimeout(finalize, 190));
+    return true;
+  };
 
   function ensureSheetHandle(sheet) {
     if (!sheet || sheet.querySelector(":scope > .mobile-sheet-handle")) return;
@@ -501,7 +592,52 @@
     }
   }
 
+  function ensureMobileSleepMenuItem() {
+    if (!el.contextMenu || mobileSleepMenuItem) return mobileSleepMenuItem;
+    const btn = document.createElement("button");
+    btn.id = "mobile-ctx-sleep";
+    btn.type = "button";
+    btn.className = "ctx-item";
+    btn.setAttribute("role", "menuitem");
+    btn.onclick = () => {
+      bridge.hideContextMenu(true);
+      bridge.openMobileSleepSheet?.();
+    };
+    const anchor = el.ctxPlaylistTrigger?.nextElementSibling || el.ctxOffline || el.contextMenu.firstElementChild;
+    if (anchor) el.contextMenu.insertBefore(btn, anchor);
+    else el.contextMenu.appendChild(btn);
+    mobileSleepMenuItem = btn;
+    return btn;
+  }
+
+  function syncSleepMenuItem() {
+    if (!mobileSleepMenuItem) return;
+    mobileSleepMenuItem.textContent = currentSleepActive
+      ? `Таймер сна · ${currentSleepLabel}`
+      : "Таймер сна";
+  }
+
+  hooks.syncSleepTimer = (label, activeOption) => {
+    currentSleepLabel = label || "Таймер";
+    currentSleepActive = activeOption !== "0";
+    syncSleepMenuItem();
+  };
+
+  hooks.onMobileMoreMenuOpen = () => {
+    openedMoreFromMobilePlayer = true;
+  };
+
   hooks.onTrackMenuOpen = (track, playlistsOnly) => {
+    const fromPlayer = openedMoreFromMobilePlayer && bridge.isMobilePlayerOpen();
+    openedMoreFromMobilePlayer = false;
+    if (el.ctxLyrics) {
+      el.ctxLyrics.classList.toggle("mobile-ctx-hidden", fromPlayer);
+    }
+    const sleepBtn = ensureMobileSleepMenuItem();
+    if (sleepBtn) {
+      sleepBtn.classList.toggle("mobile-ctx-hidden", Boolean(playlistsOnly || !fromPlayer));
+      syncSleepMenuItem();
+    }
     renderTrackSheetHeader(track, playlistsOnly);
     markSheetOpen(el.contextMenu);
   };
@@ -530,10 +666,11 @@
     const closeTopSheet = (event) => {
       event.preventDefault();
       event.stopPropagation();
-      if (!el.contextMenu.classList.contains("hidden")) bridge.hideContextMenu();
-      else if (!el.playlistMenu.classList.contains("hidden")) bridge.closePlaylistMenu(false);
-      else if (bridge.isEqPresetMenuOpen()) bridge.closeEqPresetMenu(false);
-      else if (!el.playerMoreMenu.classList.contains("hidden")) bridge.setPlayerMoreOpen(false);
+      const isOpen = (node) => node && !node.classList.contains("hidden") && !node.classList.contains("is-closing");
+      if (isOpen(el.contextMenu)) bridge.hideContextMenu();
+      else if (isOpen(el.playlistMenu)) bridge.closePlaylistMenu(false);
+      else if (bridge.isEqPresetMenuOpen() && !el.eqPresetsMenu.classList.contains("is-closing")) bridge.closeEqPresetMenu(false);
+      else if (isOpen(el.playerMoreMenu)) bridge.setPlayerMoreOpen(false);
       else if (bridge.isProfilePopoverOpen()) bridge.closeProfilePopover(false);
     };
     sheetBackdrop.addEventListener("pointerdown", closeTopSheet);
@@ -556,7 +693,7 @@
   });
   attachSheetSwipeDismiss(mp.sleepSheet, () => bridge.closeMobileSleepSheet());
 
-  // --- Встроенная вкладка «Текст» внутри полноэкранного плеера ---
+  // --- Двухрежимный текст песни: Inline на месте обложки + Fullscreen караоке ---
   function syncMobileLyricsMeta() {
     const track = state.currentTrack;
     if (mpLyricsTitle) mpLyricsTitle.textContent = track?.title || "Выберите трек";
@@ -564,6 +701,16 @@
       mpLyricsArtist.textContent = track
         ? (track.artists || []).map((a) => a?.name).filter(Boolean).join(", ")
         : "";
+    }
+    if (mpLyricsCover) {
+      const src = track ? (bridge.trackCoverUrl(track, 160) || bridge.trackCoverUrl(track, 120)) : "";
+      if (src) {
+        if (mpLyricsCover.getAttribute("src") !== src) mpLyricsCover.src = src;
+        mpLyricsCover.classList.remove("hidden");
+      } else {
+        mpLyricsCover.removeAttribute("src");
+        mpLyricsCover.classList.add("hidden");
+      }
     }
     if (mpLyricsPlay) {
       mpLyricsPlay.dataset.icon = el.btnPlay.dataset.icon;
@@ -573,6 +720,86 @@
       const liked = Boolean(track && state.likedIds.has(String(track.id)));
       mpLyricsLike.disabled = !track;
       mpLyricsLike.setAttribute("aria-pressed", String(liked));
+    }
+  }
+
+  function renderInlineLyricsMessage(message) {
+    if (!mpInlineContent) return;
+    if (lastInlineLineKey === `msg:${message}`) return;
+    lastInlineLineKey = `msg:${message}`;
+    mpInlineContent.classList.remove("is-plain");
+    const node = document.createElement("p");
+    node.className = "mobile-inline-lyric-line is-status";
+    node.textContent = message;
+    mpInlineContent.replaceChildren(node);
+  }
+
+  function renderInlineSyncedLine(index, lines) {
+    if (!mpInlineContent || !Array.isArray(lines) || !lines.length) return;
+    const safeIdx = index >= 0 ? index : 0;
+    const lineText = String(lines[safeIdx]?.text || "").trim() || "• • •";
+    const key = `sync:${safeIdx}:${lineText}`;
+    if (lastInlineLineKey === key) return;
+    lastInlineLineKey = key;
+    mpInlineContent.classList.remove("is-plain");
+    const node = document.createElement("p");
+    node.className = index >= 0
+      ? "mobile-inline-lyric-line is-active"
+      : "mobile-inline-lyric-line is-waiting";
+    node.textContent = lineText;
+    mpInlineContent.replaceChildren(node);
+  }
+
+  function renderInlinePlainLyrics(lines) {
+    if (!mpInlineContent || !Array.isArray(lines) || !lines.length) return;
+    const key = `plain:${lines.length}:${lines[0]?.text || ""}`;
+    if (lastInlineLineKey === key) return;
+    lastInlineLineKey = key;
+    mpInlineContent.classList.add("is-plain");
+    const frag = document.createDocumentFragment();
+    for (const line of lines) {
+      const text = String(line?.text || "").trim();
+      if (!text) continue;
+      const p = document.createElement("p");
+      p.className = "mobile-inline-lyric-plain";
+      p.textContent = text;
+      frag.appendChild(p);
+    }
+    mpInlineContent.replaceChildren(frag);
+    mpInlineContent.scrollTop = 0;
+  }
+
+  function syncInlineLyricsSnapshot() {
+    if (!inlineLyricsMode || !mpInlineContent) return;
+    const lyrics = state.lyrics;
+    if (!lyrics?.lines?.length) {
+      const fallbackText = el.lyricsBody?.textContent?.trim();
+      renderInlineLyricsMessage(fallbackText || "Загрузка текста...");
+      return;
+    }
+    if (lyrics.synced) {
+      renderInlineSyncedLine(state.activeLyricIndex, lyrics.lines);
+    } else {
+      renderInlinePlainLyrics(lyrics.lines);
+    }
+  }
+
+  function setInlineLyricsMode(enabled) {
+    if (!mp.overlay || !mpInlineCard) return;
+    const next = Boolean(enabled && state.currentTrack);
+    if (next === inlineLyricsMode) return;
+    inlineLyricsMode = next;
+    mp.overlay.dataset.inlineLyrics = next ? "true" : "false";
+    mpInlineCard.setAttribute("aria-hidden", String(!next));
+    mp.lyricsBtn?.setAttribute("aria-pressed", String(next));
+    if (next) {
+      lastInlineLineKey = "";
+      renderInlineLyricsMessage("Загрузка текста...");
+      bridge.loadCurrentLyrics();
+      requestAnimationFrame(() => {
+        syncInlineLyricsSnapshot();
+        bridge.syncActiveLyric(state.positionMs, true);
+      });
     }
   }
 
@@ -590,14 +817,9 @@
     const lyrics = mode === "lyrics";
     if (!mp.overlay || !mpLyricsPane || !mpLyricsBody) return;
     if (lyrics === mobileLyricsMode) return;
+    clearTimeout(lyricsPaneCloseTimer);
+    lyricsPaneCloseTimer = null;
     mobileLyricsMode = lyrics;
-    mp.overlay.dataset.playerMode = lyrics ? "lyrics" : "cover";
-    mpTabCover?.setAttribute("aria-selected", String(!lyrics));
-    mpTabLyrics?.setAttribute("aria-selected", String(lyrics));
-    mpStage?.classList.toggle("hidden", lyrics);
-    mpSections?.classList.toggle("hidden", lyrics);
-    mpLyricsPane.classList.toggle("hidden", !lyrics);
-    mp.scroll.scrollTop = 0;
 
     if (lyrics) {
       bridge.closeMobileQueueSheet();
@@ -606,15 +828,80 @@
       if (el.lyricsHint) mpLyricsBody.appendChild(el.lyricsHint);
       if (el.lyricsBody) mpLyricsBody.appendChild(el.lyricsBody);
       syncMobileLyricsMeta();
-      hooks.syncMobilePosition?.(state.positionMs);
+      mpLyricsPane.classList.remove("hidden", "is-closing");
+      mp.overlay.dataset.playerMode = "lyrics";
+      mpHeader?.classList.add("is-lyrics-hidden");
+      mpStage?.classList.add("is-lyrics-hidden");
+      mpSections?.classList.add("is-lyrics-hidden");
+      mp.scroll.scrollTop = 0;
       bridge.loadCurrentLyrics();
-      requestAnimationFrame(() => bridge.syncActiveLyric(state.positionMs, true));
+      if (isReducedMotion()) {
+        mpLyricsPane.classList.add("is-open");
+        bridge.syncActiveLyric(state.positionMs, true);
+      } else {
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => {
+            if (!mobileLyricsMode) return;
+            mpLyricsPane.classList.add("is-open");
+            requestAnimationFrame(() => bridge.syncActiveLyric(state.positionMs, true));
+          });
+        });
+      }
+      mpLyricsCollapse?.focus({ preventScroll: true });
     } else {
-      restoreLyricsHome();
+      mp.overlay.dataset.playerMode = "cover";
+      mpHeader?.classList.remove("is-lyrics-hidden");
+      mpStage?.classList.remove("is-lyrics-hidden");
+      mpSections?.classList.remove("is-lyrics-hidden");
+      mpLyricsPane.classList.remove("is-open");
+      if (isReducedMotion()) {
+        mpLyricsPane.classList.add("hidden");
+        mpLyricsPane.classList.remove("is-closing");
+        restoreLyricsHome();
+        return;
+      }
+      mpLyricsPane.classList.add("is-closing");
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(lyricsPaneCloseTimer);
+        lyricsPaneCloseTimer = null;
+        mpLyricsPane.removeEventListener("transitionend", onEnd);
+        if (!mobileLyricsMode) {
+          mpLyricsPane.classList.remove("is-closing");
+          mpLyricsPane.classList.add("hidden");
+          restoreLyricsHome();
+          if (inlineLyricsMode) syncInlineLyricsSnapshot();
+        }
+      };
+      const onEnd = (event) => {
+        if (event.target === mpLyricsPane && event.propertyName === "transform") finish();
+      };
+      mpLyricsPane.addEventListener("transitionend", onEnd);
+      lyricsPaneCloseTimer = setTimeout(finish, 195);
     }
   }
 
-  hooks.isMobileLyricsVisible = () => mobileLyricsMode && bridge.isMobilePlayerOpen();
+  hooks.isMobileLyricsVisible = () => (mobileLyricsMode || inlineLyricsMode) && bridge.isMobilePlayerOpen();
+  hooks.toggleInlineLyrics = () => {
+    if (!state.currentTrack || !mp.overlay || !mpInlineCard) return false;
+    setInlineLyricsMode(!inlineLyricsMode);
+    return true;
+  };
+  hooks.onLyricsUpdated = ({ synced, lines, message }) => {
+    if (!inlineLyricsMode) return;
+    if (!lines?.length) {
+      renderInlineLyricsMessage(message || "Текст песни отсутствует");
+      return;
+    }
+    if (synced) renderInlineSyncedLine(state.activeLyricIndex, lines);
+    else renderInlinePlainLyrics(lines);
+  };
+  hooks.syncActiveLyric = (index, lines, synced) => {
+    if (!inlineLyricsMode || !synced) return;
+    renderInlineSyncedLine(index, lines);
+  };
   hooks.openMobileLyrics = () => {
     if (!state.currentTrack || !mp.overlay) return false;
     if (!bridge.isMobilePlayerOpen()) {
@@ -624,13 +911,29 @@
     return true;
   };
   hooks.beforeCloseMobilePlayer = () => {
-    if (mobileLyricsMode) setMobilePlayerMode("cover");
+    if (mobileLyricsMode) {
+      clearTimeout(lyricsPaneCloseTimer);
+      lyricsPaneCloseTimer = null;
+      mobileLyricsMode = false;
+      mp.overlay.dataset.playerMode = "cover";
+      mpHeader?.classList.remove("is-lyrics-hidden");
+      mpStage?.classList.remove("is-lyrics-hidden");
+      mpSections?.classList.remove("is-lyrics-hidden");
+      mpLyricsPane?.classList.remove("is-open", "is-closing");
+      mpLyricsPane?.classList.add("hidden");
+      restoreLyricsHome();
+    }
+    if (inlineLyricsMode) setInlineLyricsMode(false);
   };
   hooks.syncMobilePlayer = (trackChanged) => {
     syncMobileLyricsMeta();
     syncNativeNotificationLike();
-    if (mobileLyricsMode && bridge.isMobilePlayerOpen() && trackChanged) {
-      bridge.loadCurrentLyrics();
+    if (trackChanged) {
+      lastInlineLineKey = "";
+      if ((mobileLyricsMode || inlineLyricsMode) && bridge.isMobilePlayerOpen()) {
+        if (inlineLyricsMode) renderInlineLyricsMessage("Загрузка текста...");
+        bridge.loadCurrentLyrics();
+      }
     }
   };
   hooks.syncLike = (liked) => {
@@ -640,15 +943,13 @@
     }
     syncNativeNotificationLike(liked);
   };
-  hooks.syncMobilePosition = (positionMs) => {
-    if (!mobileLyricsMode || !mpLyricsFill) return;
-    const duration = state.currentTrack?.durationMs || 0;
-    const fraction = duration ? Math.max(0, Math.min(1, (positionMs || 0) / duration)) : 0;
-    mpLyricsFill.style.transform = `scaleX(${fraction.toFixed(4)})`;
-  };
 
-  mpTabCover?.addEventListener("click", () => setMobilePlayerMode("cover"));
-  mpTabLyrics?.addEventListener("click", () => setMobilePlayerMode("lyrics"));
+  mpInlineExpand?.addEventListener("click", (event) => {
+    event.stopPropagation();
+    if (!state.currentTrack) return;
+    setMobilePlayerMode("lyrics");
+  });
+  mpLyricsCollapse?.addEventListener("click", () => setMobilePlayerMode("cover"));
   mpLyricsPlay?.addEventListener("click", () => el.btnPlay.click());
   mpLyricsLike?.addEventListener("click", () => el.btnNpLike.click());
 
@@ -695,6 +996,98 @@
   let settingsIndexEl = null;
   let eqOpenedFromMobileSettings = false;
   let savedProfileReopenForEq = false;
+  let settingsOpenRaf = null;
+  let settingsCloseTimer = null;
+  let eqOpenRaf = null;
+  let eqCloseTimer = null;
+
+  function cancelSettingsTimers() {
+    if (settingsOpenRaf !== null) {
+      cancelAnimationFrame(settingsOpenRaf);
+      settingsOpenRaf = null;
+    }
+    if (settingsCloseTimer !== null) {
+      clearTimeout(settingsCloseTimer);
+      settingsCloseTimer = null;
+    }
+  }
+
+  function cancelEqTimers() {
+    if (eqOpenRaf !== null) {
+      cancelAnimationFrame(eqOpenRaf);
+      eqOpenRaf = null;
+    }
+    if (eqCloseTimer !== null) {
+      clearTimeout(eqCloseTimer);
+      eqCloseTimer = null;
+    }
+  }
+
+  function openMobileSettingsDialog(onFrameReady) {
+    if (!el.settingsModal) return;
+    cancelSettingsTimers();
+    el.settingsModal.classList.remove("is-closing");
+    if (!el.settingsModal.open) {
+      el.settingsModal.showModal();
+    }
+    const activate = () => {
+      settingsOpenRaf = null;
+      if (!el.settingsModal.open || el.settingsModal.classList.contains("is-closing")) return;
+      el.settingsModal.classList.add("is-open");
+      if (onFrameReady) {
+        requestAnimationFrame(() => {
+          if (el.settingsModal.open && !el.settingsModal.classList.contains("is-closing")) {
+            onFrameReady();
+          }
+        });
+      }
+    };
+    if (isReducedMotion()) {
+      el.settingsModal.classList.add("is-open");
+      onFrameReady?.();
+      return;
+    }
+    // Double rAF guarantees WebKit <dialog>.showModal() paints the start frame before animating.
+    settingsOpenRaf = requestAnimationFrame(() => {
+      settingsOpenRaf = requestAnimationFrame(activate);
+    });
+  }
+
+  function closeMobileSettingsDialog(afterClose) {
+    if (!el.settingsModal || !el.settingsModal.open) {
+      afterClose?.();
+      return true;
+    }
+    cancelSettingsTimers();
+    el.settingsModal.classList.remove("is-open");
+    if (isReducedMotion()) {
+      el.settingsModal.classList.remove("is-closing");
+      el.settingsModal.close();
+      afterClose?.();
+      return true;
+    }
+    if (el.settingsModal.classList.contains("is-closing")) return true;
+    el.settingsModal.classList.add("is-closing");
+
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      cancelSettingsTimers();
+      el.settingsModal.removeEventListener("transitionend", onEnd);
+      if (el.settingsModal.classList.contains("is-closing")) {
+        el.settingsModal.classList.remove("is-closing");
+        if (el.settingsModal.open) el.settingsModal.close();
+        afterClose?.();
+      }
+    };
+    const onEnd = (event) => {
+      if (event.target === el.settingsModal && event.propertyName === "transform") finish();
+    };
+    el.settingsModal.addEventListener("transitionend", onEnd);
+    settingsCloseTimer = setTimeout(finish, 195);
+    return true;
+  }
 
   function tagMobileSettingsGroups() {
     const iface = document.getElementById("settings-interface");
@@ -755,11 +1148,13 @@
         if (item.id === "sound") {
           eqOpenedFromMobileSettings = true;
           savedProfileReopenForEq = settingsOpenedFromProfile;
+          cancelSettingsTimers();
+          el.settingsModal?.classList.remove("is-open", "is-closing");
           if (el.settingsModal?.open) el.settingsModal.close();
           bridge.openSoundSettings(null);
           return;
         }
-        setMobileSettingsPage(item.id);
+        setMobileSettingsPage(item.id, "forward");
       };
       settingsIndexEl.appendChild(btn);
     }
@@ -769,9 +1164,10 @@
     else el.settingsModal.appendChild(settingsIndexEl);
   }
 
-  function setMobileSettingsPage(page) {
+  function setMobileSettingsPage(page, dir = "none") {
     mobileSettingsPage = page;
     el.settingsModal.dataset.mobileSettingsPage = page;
+    el.settingsModal.dataset.mobileSettingsDir = dir;
     const titleEl = document.getElementById("settings-title");
     const pageDef = SETTINGS_PAGES.find((item) => item.id === page);
     if (titleEl) titleEl.textContent = page === "index" ? "Настройки" : (pageDef?.title || "Настройки");
@@ -794,24 +1190,97 @@
   }, true);
 
   buildMobileSettingsIndex();
-  hooks.onSettingsOpen = (tabName) => {
+  hooks.onSettingsOpen = (tabName, deferredRender) => {
     if (!settingsIndexEl) buildMobileSettingsIndex();
     const openAppearance = lastSettingsTrigger === "appearance" && tabName === "interface";
     lastSettingsTrigger = null;
     const targetPage = tabName === "system" ? "account" : (openAppearance ? "appearance" : "index");
-    setMobileSettingsPage(targetPage);
-    el.btnSettingsBack?.focus({ preventScroll: true });
+    setMobileSettingsPage(targetPage, "none");
+    openMobileSettingsDialog(() => {
+      deferredRender?.();
+      el.btnSettingsBack?.focus({ preventScroll: true });
+    });
     return true;
   };
+  hooks.closeSettingsModal = () => closeMobileSettingsDialog();
   hooks.onSettingsBack = () => {
     if (mobileSettingsPage !== "index") {
-      setMobileSettingsPage("index");
+      setMobileSettingsPage("index", "back");
       return true;
     }
     const reopenProfile = settingsOpenedFromProfile;
     settingsOpenedFromProfile = false;
-    el.settingsModal.close();
-    if (reopenProfile) bridge.openProfilePopover(false);
+    closeMobileSettingsDialog(() => {
+      if (reopenProfile) bridge.openProfilePopover(false);
+    });
+    return true;
+  };
+  hooks.onSoundSettingsOpen = (deferredRender) => {
+    if (!el.eqModal) return false;
+    cancelEqTimers();
+    const wasHidden = el.eqModal.classList.contains("hidden");
+    el.eqModal.classList.remove("hidden", "is-closing");
+    const start = () => {
+      eqOpenRaf = null;
+      if (el.eqModal.classList.contains("hidden") || el.eqModal.classList.contains("is-closing")) return;
+      el.eqModal.classList.add("is-open");
+      if (deferredRender) {
+        requestAnimationFrame(() => {
+          if (!el.eqModal.classList.contains("hidden") && !el.eqModal.classList.contains("is-closing")) {
+            deferredRender();
+          }
+        });
+      }
+    };
+    if (isReducedMotion()) {
+      el.eqModal.classList.add("is-open");
+      deferredRender?.();
+      return true;
+    }
+    if (wasHidden) {
+      eqOpenRaf = requestAnimationFrame(() => {
+        eqOpenRaf = requestAnimationFrame(start);
+      });
+    } else {
+      eqOpenRaf = requestAnimationFrame(start);
+    }
+    return true;
+  };
+  hooks.onSoundSettingsClose = (afterClose) => {
+    if (!el.eqModal || el.eqModal.classList.contains("hidden")) {
+      afterClose?.();
+      return true;
+    }
+    cancelEqTimers();
+    el.eqModal.classList.remove("is-open");
+    if (isReducedMotion()) {
+      el.eqModal.classList.remove("is-closing");
+      el.eqModal.classList.add("hidden");
+      afterClose?.();
+      return true;
+    }
+    if (el.eqModal.classList.contains("is-closing")) return true;
+    el.eqModal.classList.add("is-closing");
+    const card = el.eqModal.querySelector(".eq-card");
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      cancelEqTimers();
+      el.eqModal.removeEventListener("transitionend", onEnd);
+      if (el.eqModal.classList.contains("is-closing")) {
+        el.eqModal.classList.remove("is-closing");
+        el.eqModal.classList.add("hidden");
+        afterClose?.();
+      }
+    };
+    const onEnd = (event) => {
+      if ((event.target === card || event.target === el.eqModal) && event.propertyName === "transform") {
+        finish();
+      }
+    };
+    el.eqModal.addEventListener("transitionend", onEnd);
+    eqCloseTimer = setTimeout(finish, 195);
     return true;
   };
   hooks.afterCloseSoundSettings = () => {
@@ -819,16 +1288,28 @@
     eqOpenedFromMobileSettings = false;
     const restoreProfile = savedProfileReopenForEq;
     savedProfileReopenForEq = false;
-    if (el.settingsModal && !el.settingsModal.open) {
-      el.settingsModal.showModal();
+    if (el.settingsModal) {
       settingsOpenedFromProfile = restoreProfile;
-      setMobileSettingsPage("index");
+      setMobileSettingsPage("index", "back");
+      openMobileSettingsDialog();
+      bridge.syncWaveAnimation?.();
     }
     return true;
   };
+  el.settingsModal?.addEventListener("cancel", (event) => {
+    event.preventDefault();
+    if (mobileSettingsPage !== "index") {
+      setMobileSettingsPage("index", "back");
+      return;
+    }
+    closeMobileSettingsDialog();
+  });
   el.settingsModal?.addEventListener("close", () => {
+    cancelSettingsTimers();
+    el.settingsModal.classList.remove("is-open", "is-closing");
     mobileSettingsPage = "index";
     settingsOpenedFromProfile = false;
+    bridge.syncWaveAnimation?.();
   });
 
   // --- Тач-жесты: long-press для меню, свайп вправо «В очередь», pull-to-refresh ---
@@ -1084,11 +1565,11 @@
 
   // --- Системная кнопка «Назад» (Android) ---
   hooks.handleAndroidBack = () => {
-    if (!el.contextMenu.classList.contains("hidden")) {
+    if (!el.contextMenu.classList.contains("hidden") && !el.contextMenu.classList.contains("is-closing")) {
       bridge.hideContextMenu();
       return true;
     }
-    if (!el.playlistMenu.classList.contains("hidden")) {
+    if (!el.playlistMenu.classList.contains("hidden") && !el.playlistMenu.classList.contains("is-closing")) {
       bridge.closePlaylistMenu(false);
       return true;
     }
@@ -1096,7 +1577,7 @@
       bridge.closeProfilePopover(false);
       return true;
     }
-    if (el.wavePills.matches(":popover-open")) {
+    if (el.wavePills.matches(":popover-open") && !el.wavePills.classList.contains("is-closing")) {
       bridge.closeWaveSettings(true);
       return true;
     }
@@ -1116,17 +1597,17 @@
       el.logsModal.close();
       return true;
     }
-    if (!el.eqModal.classList.contains("hidden")) {
-      if (bridge.isEqPresetMenuOpen()) bridge.closeEqPresetMenu(false);
+    if (!el.eqModal.classList.contains("hidden") && !el.eqModal.classList.contains("is-closing")) {
+      if (bridge.isEqPresetMenuOpen() && !el.eqPresetsMenu.classList.contains("is-closing")) bridge.closeEqPresetMenu(false);
       else bridge.closeSoundSettings();
       return true;
     }
-    if (el.settingsModal.open) {
+    if (el.settingsModal.open && !el.settingsModal.classList.contains("is-closing")) {
       if (mobileSettingsPage !== "index") {
-        setMobileSettingsPage("index");
+        setMobileSettingsPage("index", "back");
         return true;
       }
-      el.settingsModal.close();
+      closeMobileSettingsDialog();
       return true;
     }
     if (el.legalDialog.open) {
