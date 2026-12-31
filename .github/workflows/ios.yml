@@ -2,15 +2,6 @@ name: Build iOS IPA
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main, master]
-    paths:
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "crates/**"
-      - "src-tauri/**"
-      - "ui/**"
-      - ".github/workflows/ios.yml"
 
 concurrency:
   group: ios-${{ github.ref }}

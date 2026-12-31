@@ -10,8 +10,11 @@
 | --- | --- |
 | Windows x64 | [Портативный (.exe)](https://github.com/awiex/ym-desktop-beta/releases/download/v0.2.1/Sonata-Beta-windows-x64.exe) (13.3 МБ) |
 | Android 8.0 и новее, ARM64 | [Установщик (.apk)](https://github.com/awiex/ym-desktop-beta/releases/download/v0.2.1/Sonata-Beta-android-arm64.apk) (16.5 МБ) |
+| iOS (ARM64) | [Пакет (.ipa)](https://github.com/awiex/ym-desktop-beta/releases/download/v0.2.1/Sonata-Beta-ios-arm64.ipa) (4.2 МБ) |
 
 Другие версии доступны в [Releases](https://github.com/awiex/ym-desktop-beta/releases). Установщики доступны для скачивания без входа в GitHub.
+
+> **Установка на iPhone (.ipa):** файл без подписи App Store — ставится через Sideloadly, AltStore, SideStore, TrollStore или ваш сертификат подписи.
 
 > **Windows SmartScreen:** предупреждение «Неизвестный издатель» — это нормально для бесплатного open-source `.exe` без платного EV-сертификата. Нажмите **«Подробнее → Выполнить в любом случае»**. Весь исходный код открыт для проверки в этом репозитории.
 
