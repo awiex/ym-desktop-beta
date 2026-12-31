@@ -2163,7 +2163,7 @@ function applyTheme() {
     : "var(--accent-color)");
 
   themePlayerPalette = customThemeEnabled && replacePlayerColors
-    ? [[255, 0.28], [0, 0.27], [108, 0.35], [255, 0.47]].map(([tone, weight]) =>
+    ? [[255, 0.18], [0, 0.22], [0, 0.36], [255, 0.45]].map(([tone, weight]) =>
       rgb.map((channel) => Math.round(channel + (tone - channel) * weight)))
     : null;
   refreshWavePalette();
@@ -2277,14 +2277,20 @@ function refreshWavePalette() {
 
   const accentRgb = waveHexToRgb(activeAccent());
   const useCoverPure = Boolean(!themePlayerPalette && !stationPalette && track && cover);
-  const useJellyfishIdle = Boolean(waveStyle === "jellyfish" && !themePlayerPalette && !stationPalette && !preset && !track);
+  const followAccentIdle = Boolean(customThemeEnabled && !themePlayerPalette && !stationPalette && !preset && !track);
+  const accentIdlePalette = followAccentIdle
+    ? [[255, 0.18], [0, 0.22], [0, 0.36], [255, 0.45]].map(([tone, weight]) =>
+      `rgb(${accentRgb.map((channel) => Math.round(channel + (tone - channel) * weight)).join(", ")})`)
+    : null;
   const themeMixWeights = [0.24, 0.18, 0.20, 0.48];
-  const colors = useCoverPure || useJellyfishIdle || themePlayerPalette
-    ? resolved
-    : resolved.map((color, index) => {
-      const mixed = mixRgbColor(parseRgbColor(color), accentRgb, themeMixWeights[index] ?? 0.2);
-      return `rgb(${mixed.join(", ")})`;
-    });
+  const colors = accentIdlePalette
+    ? accentIdlePalette
+    : (useCoverPure || themePlayerPalette || (waveStyle === "jellyfish" && !stationPalette && !preset && !track))
+      ? resolved
+      : resolved.map((color, index) => {
+        const mixed = mixRgbColor(parseRgbColor(color), accentRgb, themeMixWeights[index] ?? 0.2);
+        return `rgb(${mixed.join(", ")})`;
+      });
 
   const key = colors.join("|");
   if (wavePaletteKey !== key) {

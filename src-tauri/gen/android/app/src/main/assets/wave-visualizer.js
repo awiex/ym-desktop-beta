@@ -164,21 +164,27 @@ function hslToRgbTuple(h, s, l) {
 
 function ensureVibrantWaveColor(rgb, index = 0) {
   const [h, s, l] = rgbToHslTuple(rgb[0], rgb[1], rgb[2]);
-  const targetHue = s < 0.05 ? [214, 238, 224, 206][index % 4] : h;
+  if (s < 0.08) {
+    // Preserve pure white / silver / gray achromatic accents without shifting hue to blue/violet.
+    const stops = [0.96, 0.78, 0.62, 1.0];
+    const baseL = l >= 0.85
+      ? stops[index % 4]
+      : Math.max(0.46, Math.min(0.96, l * (0.82 + 0.18 * stops[index % 4])));
+    const v = Math.round(baseL * 255);
+    return [v, v, v];
+  }
   const minSat = [0.56, 0.58, 0.62, 0.54][index % 4];
-  const liftedS = s < 0.05
-    ? 0.26
-    : Math.min(0.92, Math.max(minSat, s * 1.18 + 0.12));
+  const liftedS = Math.min(0.92, Math.max(minSat, s * 1.18 + 0.12));
   const minLight = [0.46, 0.48, 0.36, 0.58][index % 4];
   const maxLight = [0.72, 0.74, 0.62, 0.80][index % 4];
   let liftedL = Math.max(minLight, Math.min(maxLight, l < 0.38 ? minLight + l * 0.25 : l));
-  let out = hslToRgbTuple(targetHue, liftedS, liftedL);
+  let out = hslToRgbTuple(h, liftedS, liftedL);
   // Perceptual luminance lift ensures dark blue/violet/brown covers remain luminous.
   const luma = (0.2126 * out[0] + 0.7152 * out[1] + 0.0722 * out[2]) / 255;
   const minLuma = [0.24, 0.26, 0.16, 0.34][index % 4];
   if (luma < minLuma && liftedL < 0.78) {
     liftedL = Math.min(0.78, liftedL + (minLuma - luma) * 0.75);
-    out = hslToRgbTuple(targetHue, liftedS, liftedL);
+    out = hslToRgbTuple(h, liftedS, liftedL);
   }
   return out;
 }
@@ -186,6 +192,14 @@ function ensureVibrantWaveColor(rgb, index = 0) {
 function normalizeWavePalette(colors) {
   const parsed = (Array.isArray(colors) && colors.length ? colors : ["#FFD600", "#FF2E93", "#7B2CBF"])
     .map(parseColorTuple);
+  const allAchromatic = parsed.every((rgb) => rgbToHslTuple(rgb[0], rgb[1], rgb[2])[1] < 0.08);
+  if (allAchromatic) {
+    const c0 = ensureVibrantWaveColor(parsed[0], 0);
+    const c1 = ensureVibrantWaveColor(parsed[1] || mixRgbTuple(c0, [188, 188, 188], 0.6), 1);
+    const c2 = ensureVibrantWaveColor(parsed[2] || mixRgbTuple(c0, [142, 142, 142], 0.7), 2);
+    const c3 = ensureVibrantWaveColor(parsed[3] || [255, 255, 255], 3);
+    return [c0, c1, c2, c3];
+  }
   const c0 = ensureVibrantWaveColor(parsed[0], 0);
   const c1 = ensureVibrantWaveColor(parsed[1] || mixRgbTuple(c0, [255, 46, 147], 0.55), 1);
   const c2 = ensureVibrantWaveColor(parsed[2] || mixRgbTuple(c1, [82, 42, 180], 0.65), 2);
@@ -1252,6 +1266,23 @@ class WaveVisualizer {
     const [h1, s1, l1] = rgbToHslTuple(c1[0], c1[1], c1[2]);
     const [h2, s2, l2] = rgbToHslTuple(c2[0], c2[1], c2[2]);
     const [h3, s3, l3] = rgbToHslTuple(c3[0], c3[1], c3[2]);
+
+    if (Math.max(s0, s1, s2, s3) < 0.08) {
+      const a = Math.round(clamp01(0.78 + (l0 + l1) * 0.08) * 255);
+      const b = Math.round(clamp01(0.62 + l2 * 0.16) * 255);
+      const c = Math.round(clamp01(0.88 + l3 * 0.10) * 255);
+      const d = Math.round(clamp01(0.48 + l0 * 0.14) * 255);
+      return {
+        deepHalo: [d, d, d],
+        famA: [a, a, a],
+        famB: [b, b, b],
+        famC: [c, c, c],
+        hotA: [255, 255, 255],
+        hotB: [242, 242, 242],
+        hotC: [255, 255, 255],
+        goldSpark: [255, 255, 255],
+      };
+    }
 
     const hueDist = (a, b) => {
       const d = Math.abs(a - b) % 360;

@@ -52,14 +52,22 @@ const WAVE_FIELD_FRAGMENT = [
   "",
   "  float pigmentFlow = sin(q.x * 2.7 + q.y * 3.1 + twist * 0.90 + upper * 1.4);",
   "  float dye = smoothstep(-0.64, 0.76, pigmentFlow);",
+  "  float palMax = max(max(u_palette[0].r, max(u_palette[0].g, u_palette[0].b)),",
+  "                     max(u_palette[2].r, max(u_palette[2].g, u_palette[2].b)));",
+  "  float palMin = min(min(u_palette[0].r, min(u_palette[0].g, u_palette[0].b)),",
+  "                     min(u_palette[2].r, min(u_palette[2].g, u_palette[2].b)));",
+  "  float palChroma = smoothstep(0.04, 0.16, palMax - palMin);",
   "  vec3 coreColor = mix(u_palette[0], u_palette[2], 0.18 + dye * 0.56);",
-  "  vec3 deepColor = mix(vec3(0.12, 0.065, 0.27), u_palette[2] * 0.57, 0.59);",
+  "  float luma2 = dot(u_palette[2], vec3(0.2126, 0.7152, 0.0722));",
+  "  vec3 tintedDeep = mix(vec3(0.12, 0.065, 0.27), u_palette[2] * 0.57, 0.59);",
+  "  vec3 monoDeep = vec3(luma2 * 0.36);",
+  "  vec3 deepColor = mix(monoDeep, tintedDeep, palChroma);",
   "  float deepFold = smoothstep(-0.15, 0.90, sin(q.x * 3.2 - q.y * 2.85 - twist + 1.4));",
   "  coreColor = mix(coreColor, deepColor, deepFold * 0.57);",
   "  vec3 edgeColor = mix(u_palette[1], u_palette[3], 0.33 + lower * 0.12);",
   "  float outer = smoothstep(0.045, 0.58, density);",
   "  float inside = smoothstep(0.30, 0.84, density);",
-  "  vec3 base = vec3(0.041, 0.029, 0.049);",
+  "  vec3 base = mix(vec3(0.035), vec3(0.041, 0.029, 0.049), palChroma);",
   "  vec3 color = base;",
   "  float kick = max(0.0, beat + 0.38 * max(0.0, bounce));",
   "  color += mix(u_palette[2], coreColor, 0.48) * lobe(p, vec2(0.19, 0.0), vec2(0.61, 0.90), 1.05)",
@@ -73,7 +81,7 @@ const WAVE_FIELD_FRAGMENT = [
   "  float seam = exp(-seamDistance * seamDistance * (530.0 - 180.0 * mid));",
   "  float seamGate = smoothstep(-0.82, 0.55, sin(q.x * 4.4 + q.y * 3.25 + twist));",
   "  float shimmer = 0.89 + treble * 0.11 * sin(18.0 * q.x + 7.0 * q.y + time * 4.4);",
-  "  vec3 seamColor = mix(edgeColor, vec3(1.0, 0.94, 0.93), 0.18 + treble * 0.11);",
+  "  vec3 seamColor = mix(edgeColor, mix(vec3(1.0), vec3(1.0, 0.94, 0.93), palChroma), 0.18 + treble * 0.11);",
   "  color += edgeColor * softSeam * (0.09 + energy * 0.08);",
   "  color += seamColor * seam * (0.12 + kick * 0.22) * seamGate * shimmer;",
   "",
@@ -255,7 +263,10 @@ const JELLYFISH_FRAGMENT = [
   "  float shellBoost = (0.85 + 0.25 * uBass + 0.16 * uMid) * centerMask * outerFade;",
   "  vec3 crestCol1 = mix(colShell1, colWarm, mixB * 0.52);",
   "  vec3 crestCol2 = mix(colShell2, colWarm, (1.0 - mixA) * 0.44);",
-  "  vec3 hotTint = vec3(0.95, 1.0, 0.94);",
+  "  float jfMax = max(max(uColor1.r, max(uColor1.g, uColor1.b)), max(uColor2.r, max(uColor2.g, uColor2.b)));",
+  "  float jfMin = min(min(uColor1.r, min(uColor1.g, uColor1.b)), min(uColor2.r, min(uColor2.g, uColor2.b)));",
+  "  float jfChroma = smoothstep(0.04, 0.16, jfMax - jfMin);",
+  "  vec3 hotTint = mix(vec3(1.0), vec3(0.95, 1.0, 0.94), jfChroma);",
   "",
   "  accum += crestCol1 * (ridge1 * 0.50 + fil1 * 0.68) * shellBoost;",
   "  accum += crestCol2 * (ridge2 * 0.46 + fil2 * 0.62) * shellBoost;",
@@ -291,7 +302,7 @@ const JELLYFISH_FRAGMENT = [
   "    float opacity = clamp(max(mapped.r, max(mapped.g, mapped.b)) * 1.18, 0.0, 0.92);",
   "    gl_FragColor = vec4(clamp(mapped + dither, 0.0, opacity), opacity);",
   "  } else {",
-  "    vec3 base = vec3(0.028, 0.036, 0.038);",
+  "    vec3 base = mix(vec3(0.032), vec3(0.028, 0.036, 0.038), jfChroma);",
   "    vec3 outCol = base + (1.0 - base) * mapped;",
   "    gl_FragColor = vec4(clamp(outCol + dither, 0.0, 1.0), 1.0);",
   "  }",
@@ -621,6 +632,16 @@ class WaveFieldRenderer {
     const [h1, s1, l1] = jfRgbToHsl(p1[0] / 255, p1[1] / 255, p1[2] / 255);
     const [h2, s2, l2] = jfRgbToHsl(p2[0] / 255, p2[1] / 255, p2[2] / 255);
     const [h3, s3, l3] = jfRgbToHsl(p3[0] / 255, p3[1] / 255, p3[2] / 255);
+
+    if (Math.max(s0, s1, s2, s3) < 0.08) {
+      const g1 = jfClamp01(0.76 + (l0 + l1) * 0.10);
+      const g2 = jfClamp01(0.60 + l2 * 0.20);
+      const g3 = jfClamp01(0.88 + l3 * 0.10);
+      this.jfColors[0].set([g1, g1, g1]);
+      this.jfColors[1].set([g2, g2, g2]);
+      this.jfColors[2].set([g3, g3, g3]);
+      return;
+    }
 
     const mono2 = jfClamp01((26 - Math.min(jfHueDist(h0, h2), jfHueDist(h1, h2))) / 26);
     const mono3 = jfClamp01((32 - Math.min(jfHueDist(h0, h3), jfHueDist(h1, h3), jfHueDist(h2, h3))) / 32);
