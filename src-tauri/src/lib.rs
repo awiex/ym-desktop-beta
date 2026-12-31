@@ -730,9 +730,39 @@ fn token_from_oauth_callback(url: &tauri::Url, expected_state: &str) -> Option<S
 }
 
 #[cfg(windows)]
+fn resolve_oauth_webview_dir(app: &AppHandle) -> Option<std::path::PathBuf> {
+    let dir = app.path().app_local_data_dir().ok()?.join("auth-webview");
+    if let Err(error) = std::fs::create_dir_all(&dir) {
+        warn!(
+            "не удалось создать директорию для OAuth WebView2 ({}): {error}",
+            dir.display()
+        );
+        return None;
+    }
+    Some(dir)
+}
+
+#[cfg(windows)]
+fn fallback_open_oauth_in_browser(app: &AppHandle, auth_url: &str) -> Result<(), String> {
+    if let Err(open_err) = app.opener().open_url(auth_url, None::<&str>) {
+        warn!("не удалось открыть системный браузер для OAuth: {open_err}");
+        return Err(
+            "Не удалось открыть окно входа. Скопируйте ссылку авторизации или вставьте OAuth-токен в поле ниже."
+                .to_owned(),
+        );
+    }
+    Err(
+        "Открыли вход в браузере — после входа вставьте ссылку из адресной строки в поле токена ниже."
+            .to_owned(),
+    )
+}
+
+#[cfg(windows)]
 #[tauri::command]
 async fn open_oauth_window(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     if let Some(existing) = app.get_webview_window("oauth") {
+        let _ = existing.unminimize();
+        let _ = existing.show();
         let _ = existing.set_focus();
         return Ok(());
     }
@@ -746,7 +776,7 @@ async fn open_oauth_window(app: AppHandle, state: State<'_, AppState>) -> Result
     let app_handle = app.clone();
     let engine = state.engine.clone();
 
-    WebviewWindowBuilder::new(&app, "oauth", WebviewUrl::External(auth_url))
+    let mut builder = WebviewWindowBuilder::new(&app, "oauth", WebviewUrl::External(auth_url))
         .title("Авторизация — Sonata Beta")
         .incognito(true)
         .inner_size(520.0, 680.0)
@@ -774,9 +804,18 @@ async fn open_oauth_window(app: AppHandle, state: State<'_, AppState>) -> Result
                 return false;
             }
             true
-        })
-        .build()
-        .map_err(|e| e.to_string())?;
+        });
+
+    // Isolate OAuth in its own CoreWebView2Environment so its options never collide
+    // with the main window's additional_browser_args / EBWebView state (0x8007139F).
+    if let Some(auth_dir) = resolve_oauth_webview_dir(&app) {
+        builder = builder.data_directory(auth_dir);
+    }
+
+    if let Err(error) = builder.build() {
+        warn!("не удалось создать встроенное OAuth-окно WebView2: {error}");
+        return fallback_open_oauth_in_browser(&app, &auth_url_str);
+    }
 
     Ok(())
 }
