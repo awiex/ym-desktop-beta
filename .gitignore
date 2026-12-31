@@ -39,3 +39,4 @@ keystore.properties
 # Local handoff notes and agent workspace config
 /HANDOFF_HYDROGEN.md
 .agent/
+promo-tiktok/
